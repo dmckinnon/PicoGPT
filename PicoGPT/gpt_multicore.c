@@ -4,7 +4,7 @@
 #include "pico/sem.h"
 #include "pico/stdlib.h"
 
-#include "gpt_weights/gpt_constants.h"
+#include "gpt_weights_select.h"
 #include "gpt_utils.h"
 
 #if !GPT_MULTICORE

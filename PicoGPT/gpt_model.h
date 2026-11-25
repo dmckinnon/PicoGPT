@@ -2,7 +2,7 @@
 #define GPT_MODEL_H
 
 #include "arena_allocator.h"
-#include "gpt_weights/gpt_weights.h"
+#include "gpt_weights_select.h"
 #include "gpt_embeddings_ops.h"
 #include "gpt_layer_norm.h"
 #include "gpt_attention.h"
@@ -16,12 +16,12 @@
  * GPT Model Configuration
  */
 typedef struct {
-    size_t vocab_size;      // 47
-    size_t max_seq_len;     // 31
-    size_t embed_dim;       // 32
-    size_t ffn_dim;         // 128
-    size_t num_layers;      // 2
-    size_t num_heads;       // 1
+    size_t vocab_size;
+    size_t max_seq_len;
+    size_t embed_dim;
+    size_t ffn_dim;
+    size_t num_layers;
+    size_t num_heads;
     float layer_norm_eps;   // 1e-5
 } GPTConfig;
 
@@ -129,6 +129,12 @@ static inline float* gpt_transformer_forward(
                seq_len, config->max_seq_len);
         return NULL;
     }
+    for (size_t i = 0; i < seq_len; i++) {
+        if (token_ids[i] < 0 || (size_t)token_ids[i] >= config->vocab_size) {
+            printf("Error: Invalid token ID at position %zu\n", i);
+            return NULL;
+        }
+    }
     
     // 1. Embedding lookup (token + position)
     GPT_PROFILE_BEGIN(GPT_STAGE_EMBEDDINGS);
@@ -143,12 +149,23 @@ static inline float* gpt_transformer_forward(
     
     // 2. Apply transformer layers
     for (size_t layer = 0; layer < config->num_layers; layer++) {
-        current_output = transformer_layer(arena, current_output, layer, config, seq_len);
-        if (!current_output) {
+#if GPT_MODEL_V2
+        size_t checkpoint = arena_checkpoint(arena);
+#endif
+        GPT_PROFILE_LAYER(layer);
+        float* layer_output = transformer_layer(arena, current_output, layer, config, seq_len);
+        if (!layer_output) {
             printf("Error: Failed in transformer layer %zu\n", layer);
             return NULL;
         }
+#if GPT_MODEL_V2
+        memcpy(current_output, layer_output, seq_len * config->embed_dim * sizeof(float));
+        arena_restore(arena, checkpoint);
+#else
+        current_output = layer_output;
+#endif
     }
+    GPT_PROFILE_LAYER(NUM_LAYERS);
 
     return current_output;
 }
@@ -394,6 +411,14 @@ static inline void print_model_info(const GPTConfig* config) {
  * Estimate memory requirements for a forward pass
  */
 static inline size_t estimate_memory_usage(const GPTConfig* config, size_t seq_len) {
+#if GPT_MODEL_V2
+    size_t states = seq_len * config->embed_dim * sizeof(float);
+    size_t attention = 8 * states + seq_len * seq_len * sizeof(float);
+    size_t ffn = 3 * states + seq_len * config->ffn_dim * sizeof(float);
+    size_t head = states + (config->embed_dim + config->vocab_size) * sizeof(float);
+    size_t peak = attention > ffn ? attention : ffn;
+    return peak > head ? peak : head;
+#else
     size_t memory = 0;
     
     // Embeddings
@@ -418,6 +443,7 @@ static inline size_t estimate_memory_usage(const GPTConfig* config, size_t seq_l
     memory += seq_len * config->vocab_size * sizeof(float);
     
     return memory;
+#endif
 }
 
 #endif // GPT_MODEL_H

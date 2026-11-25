@@ -1,8 +1,7 @@
 #ifndef GPT_EMBEDDINGS_H
 #define GPT_EMBEDDINGS_H
 
-#include "gpt_weights/gpt_embeddings.h"
-#include "gpt_weights/gpt_constants.h"
+#include "gpt_weights_select.h"
 #include "arena_allocator.h"
 #include "gpt_utils.h"
 

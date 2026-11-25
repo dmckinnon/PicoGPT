@@ -1,4 +1,67 @@
 # PicoGPT
+
+## v2_model profiling baseline
+
+The `v2_model` branch adds the nanoGPT forward model with 768 byte-level BPE
+tokens, 128 context positions, two blocks, four heads, 64 embedding dimensions
+and 256 FFN dimensions. The original character model remains available.
+
+The new weights are extracted from `forward.tflite`, not from the TorchScript
+file. The graph-aware extractor checks projection layouts, head reshapes,
+causal masking, exact GELU, layer normalization and tied embeddings. The supplied
+tokenizer, input IDs and logits are retained in `PicoGPT/model_v2`; the manifest
+records the model hash and numerical agreement with the supplied logits.
+
+Local extraction, validation and operation profiling:
+
+```sh
+cd PicoGPT
+make extract-v2 PYTHON=./gpt_venv/bin/python \
+  V2_SOURCE=/home/davemckinnon/nanoGPT/out-tiny-sweep-david-forward
+make test-v2 PYTHON=./gpt_venv/bin/python
+make profile-v2
+```
+
+The profile reports microseconds per inference for each operation category in
+each block, plus embeddings and the final head, over 20 runs at context lengths
+1, 32, 64 and 128. GELU is separate from FFN projection in this baseline.
+Allocation, validation and instrumentation are reported separately. Host
+timings are not predictions of microcontroller performance.
+
+The host executable also supports
+`build/v2_profile probe input.i32 output.f32`: 1-128 unpadded little-endian int32
+token IDs in, exactly 768 float32 logits out. Tokenization and sampling stay
+outside the graph; use the supplied byte-level BPE tokenizer, not the old
+character vocabulary. Positions restart at zero after cropping the context.
+The TFLite reference has a fixed 128-token input; shorter C contexts are tested
+against causal prefix hidden states, not arbitrary padding.
+
+Firmware now defaults to the v2 profiling entrypoint:
+
+```sh
+cmake -S PicoGPT -B PicoGPT/build/v2-pico-profile \
+  -DPICO_SDK_PATH="$HOME/.pico-sdk/sdk/2.3.1" \
+  -DPICO_TOOLCHAIN_PATH="$HOME/.pico-sdk/toolchain/15_2_Rel1" \
+  -DGPT_MODEL_V2=ON -DGPT_PROFILE_ENABLED=ON -DGPT_FFN_FUSE_GELU=OFF
+cmake --build PicoGPT/build/v2-pico-profile -j2
+cmake --build PicoGPT/build/v2-pico-profile --target memory-report
+```
+
+Run these firmware commands from the repository root. Weights stay in
+flash/XIP: `copy_to_ram` is rejected because the float32 weights alone occupy
+625,152 bytes. A 320 KiB arena reuses attention scratch and block storage;
+its measured full-context peak is 327,680 bytes. One score matrix is reused
+across the four heads. No KV cache or quantization is introduced.
+
+On USB connection, firmware checks the reference and profiles automatically;
+`/profile` repeats the run. This is a profiling bring-up target, **not** the old
+character prompt UI, and uses the bundled input rather than on-device BPE.
+Hardware timing and runtime stack/heap watermarks still require the board.
+Multicore v2 is intentionally rejected until separately validated.
+For the original firmware/UI, configure `GPT_MODEL_V2=OFF`,
+`GPT_PROFILE_ENABLED=OFF`, and `GPT_FFN_FUSE_GELU=ON`. The original host
+`make` targets still use the character model.
+
 I’ve wanted to learn more about the optimisation techniques that go into running modern LLMs on specialised hardware for a long time, so I recently did a technical deep dive. This involved creating and training a small (few megabytes) GPT-architecture model, which got me thinking: could I optimise such a model to run on something small? What's the smallest thing I could get a reasonable GPT to run on? 
 
 Lo and behold, I give you a Generative Pretrained Transformer running on an ARM Cortex M33, at ~50 tokens per second generation. Let's dive in to how I achieved this.

@@ -133,3 +133,18 @@ Neither extraction nor testing changes the model file. These tests establish
 parity with that explicitly corrected last-position selection, not that the
 unmodified file can execute in the tested runtime. Comparing against the
 original PyTorch model remains a separate check of conversion fidelity.
+# v2 model
+
+The original model and extraction details below are retained for the legacy
+character-model path. The nanoGPT v2 graph is now also supported by
+`extract_weights_enhanced.py`: 768 vocabulary entries, 128 positions, 64
+embedding dimensions, four heads and two transformer blocks.
+
+Use `export_v2_assets.py` to extract its float32 weights into `gpt_weights_v2`
+and preserve the tokenizer, input IDs, source TFLite and reference logits in
+`model_v2`. It verifies the supplied logits before generating the firmware
+reference header and hash manifest. No quantization is performed.
+
+See the [v2 profiling instructions](../README.md#v2_model-profiling-baseline)
+for local validation and firmware builds. The v2 model uses flash/XIP weights,
+not the legacy SRAM-copy layout.

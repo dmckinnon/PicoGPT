@@ -2,6 +2,7 @@
 #define GPT_PROFILE_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifndef GPT_PROFILE_ENABLED
 #define GPT_PROFILE_ENABLED 0
@@ -33,6 +34,13 @@ void gpt_profile_record(GPTProfileStage stage, uint64_t elapsed_us);
 #else
 #define GPT_PROFILE_BEGIN(stage) ((void)0)
 #define GPT_PROFILE_END(stage) ((void)0)
+#endif
+
+#if GPT_PROFILE_ENABLED && GPT_MODEL_V2
+void gpt_profile_set_layer(size_t layer);
+#define GPT_PROFILE_LAYER(layer) gpt_profile_set_layer(layer)
+#else
+#define GPT_PROFILE_LAYER(layer) ((void)0)
 #endif
 
 #endif // GPT_PROFILE_H

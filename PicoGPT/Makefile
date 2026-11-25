@@ -11,6 +11,7 @@ SOURCE = main.c
 
 # Header dependencies
 HEADERS = arena_allocator.h \
+          gpt_weights_select.h \
           gpt_multicore.h \
           gpt_profile.h \
           gpt_utils.h \
@@ -92,6 +93,23 @@ parity-test:
 
 extract-weights:
 	$(PYTHON) -B extract_weights_enhanced.py
+
+V2_SOURCE ?= /home/davemckinnon/nanoGPT/out-tiny-sweep-david-forward
+V2_HEADERS = $(wildcard gpt_weights_v2/*.h) model_v2/reference.h
+
+extract-v2:
+	$(PYTHON) -B export_v2_assets.py "$(V2_SOURCE)"
+
+build/v2_profile: v2_main.c $(HEADERS) gpt_weights_select.h $(V2_HEADERS)
+	mkdir -p build
+	$(CC) $(CFLAGS) -std=c11 -ffp-contract=off -DGPT_MODEL_V2=1 \
+	    -DGPT_PROFILE_ENABLED=1 -DGPT_FFN_FUSE_GELU=0 -o $@ $< $(LDFLAGS)
+
+profile-v2: build/v2_profile
+	./build/v2_profile
+
+test-v2: build/v2_profile
+	$(PYTHON) -B -m unittest discover -s tests -p test_v2.py -v
 
 # Create a minimal version (single header file)
 single-header: $(HEADERS) $(SOURCE)
@@ -175,6 +193,9 @@ help:
 	@echo "  test-O*      - Build with different optimization levels"
 	@echo "  parity-test  - Compare C logits/intermediates with TFLite (requires Python dependencies)"
 	@echo "  extract-weights - Regenerate C headers from the TFLite graph"
+	@echo "  extract-v2   - Extract nanoGPT v2 weights and validation assets"
+	@echo "  test-v2      - Check v2 logits, context handling and operation profiles"
+	@echo "  profile-v2   - Run native per-block operation profiling"
 	@echo "  profile      - Build with profiling and generate report"
 	@echo "  memcheck     - Run with valgrind memory checking"
 	@echo "  static-check - Run static analysis with cppcheck"
@@ -188,4 +209,4 @@ help:
 	@echo "  install      - Install to system (requires sudo)"
 	@echo "  help         - Show this help message"
 
-.PHONY: all debug run run-debug clean single-header single check-headers sizes docs perf-test install help memcheck static-check profile test-O0 test-O1 test-O2 test-O3 test quick-test parity-test extract-weights
+.PHONY: all debug run run-debug clean single-header single check-headers sizes docs perf-test install help memcheck static-check profile test-O0 test-O1 test-O2 test-O3 test quick-test parity-test extract-weights extract-v2 profile-v2 test-v2

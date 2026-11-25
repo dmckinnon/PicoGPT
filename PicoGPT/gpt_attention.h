@@ -3,7 +3,7 @@
 
 #include "arena_allocator.h"
 #include "gpt_utils.h"
-#include "gpt_weights/gpt_constants.h"
+#include "gpt_weights_select.h"
 #include "gpt_profile.h"
 
 #ifndef GPT_ATTENTION_UNROLL4
@@ -223,8 +223,47 @@ static inline float* multi_head_attention(
     GPT_PROFILE_END(GPT_STAGE_QKV);
     
     // Step 2: Scaled Dot-Product Attention
-    scaled_dot_product_attention(query, key, value, attention_output, 
+#if NUM_HEADS == 1
+    scaled_dot_product_attention(query, key, value, attention_output,
                                 attention_scores, seq_len, embed_dim);
+#else
+    /* Q/K/V remain [sequence, embedding]; reuse one score matrix per head. */
+    const size_t head_dim = embed_dim / NUM_HEADS;
+    for (size_t head = 0; head < NUM_HEADS; head++) {
+        const size_t offset = head * head_dim;
+        GPT_PROFILE_BEGIN(GPT_STAGE_SCORES);
+        for (size_t i = 0; i < seq_len; i++) {
+            for (size_t j = 0; j < seq_len; j++) {
+                float sum = 0.0f;
+                for (size_t k = 0; k < head_dim; k++) {
+                    sum += query[i * embed_dim + offset + k] *
+                           key[j * embed_dim + offset + k];
+                }
+                attention_scores[i * seq_len + j] = sum * INV_SQRT_HEAD_DIM;
+            }
+        }
+        GPT_PROFILE_END(GPT_STAGE_SCORES);
+        GPT_PROFILE_BEGIN(GPT_STAGE_MASK_SOFTMAX);
+        for (size_t i = 0; i < seq_len; i++) {
+            float* row = attention_scores + i * seq_len;
+            for (size_t j = i + 1; j < seq_len; j++) row[j] = -INFINITY;
+            softmax_inplace(row, seq_len);
+        }
+        GPT_PROFILE_END(GPT_STAGE_MASK_SOFTMAX);
+        GPT_PROFILE_BEGIN(GPT_STAGE_WEIGHTED_VALUES);
+        for (size_t i = 0; i < seq_len; i++) {
+            for (size_t k = 0; k < head_dim; k++) {
+                float sum = 0.0f;
+                for (size_t j = 0; j < seq_len; j++) {
+                    sum += attention_scores[i * seq_len + j] *
+                           value[j * embed_dim + offset + k];
+                }
+                attention_output[i * embed_dim + offset + k] = sum;
+            }
+        }
+        GPT_PROFILE_END(GPT_STAGE_WEIGHTED_VALUES);
+    }
+#endif
     
     // Step 3: Output Projection
     GPT_PROFILE_BEGIN(GPT_STAGE_ATTN_PROJECTION);
@@ -259,6 +298,11 @@ static inline float* attention_with_residual(
     size_t seq_len,
     size_t embed_dim
 ) {
+#if GPT_MODEL_V2
+    float* output = arena_alloc_tensor_2d(arena, seq_len, embed_dim);
+    if (!output) return NULL;
+    size_t checkpoint = arena_checkpoint(arena);
+#endif
     // Pre-layer norm
     float* normalized_input = arena_alloc_tensor_2d(arena, seq_len, embed_dim);
     if (!normalized_input) {
@@ -277,16 +321,19 @@ static inline float* attention_with_residual(
     }
     
     // Residual connection
+#if !GPT_MODEL_V2
     float* output = arena_alloc_tensor_2d(arena, seq_len, embed_dim);
-    if (!output) {
-        return NULL;
-    }
+    if (!output) return NULL;
+#endif
     
     size_t total_elements = seq_len * embed_dim;
     GPT_PROFILE_BEGIN(GPT_STAGE_ATTN_RESIDUAL);
     add_tensors(input, attention_output, output, total_elements);
     GPT_PROFILE_END(GPT_STAGE_ATTN_RESIDUAL);
     
+#if GPT_MODEL_V2
+    arena_restore(arena, checkpoint);
+#endif
     return output;
 }
 

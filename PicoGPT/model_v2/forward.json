@@ -1,0 +1,42 @@
+{
+  "source_run": "/home/davemckinnon/nanoGPT/out-tiny-sweep-david-augmented/v768-l2-d64-h4-t128-s1337/latest",
+  "input_specs": {
+    "input_ids": [
+      [
+        1,
+        128
+      ],
+      "int32"
+    ]
+  },
+  "output": {
+    "name": "logits",
+    "shape": [
+      1,
+      768
+    ],
+    "dtype": "float32"
+  },
+  "model_args": {
+    "block_size": 128,
+    "vocab_size": 768,
+    "n_layer": 2,
+    "n_head": 4,
+    "n_embd": 64,
+    "dropout": 0.0,
+    "bias": false
+  },
+  "verified_greedy_new_ids": [
+    504,
+    531,
+    256,
+    266,
+    266,
+    266,
+    266,
+    266
+  ],
+  "trace_sha256": "ce9b0016dc3ecf4c051b523c26ed9f125a948618920d3e17f1ce8c161903541f",
+  "contract": "Unpadded context of exactly sequence_length tokens. Positions start at zero. Tokenization, sampling, appending and cropping stay outside the graph. Shorter startup contexts require another input-shape compilation or a separately implemented and validated masked-padding interface; do not pad with arbitrary tokens.",
+  "conversion_status": "Local TorchScript verified; AI Hub/TFLite conversion not performed."
+}

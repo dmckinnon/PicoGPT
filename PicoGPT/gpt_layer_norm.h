@@ -2,7 +2,7 @@
 #define GPT_LAYER_NORM_H
 
 #include "arena_allocator.h"
-#include "gpt_weights/gpt_constants.h"
+#include "gpt_weights_select.h"
 #include "gpt_utils.h"
 
 /**

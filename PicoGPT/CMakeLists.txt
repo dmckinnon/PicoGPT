@@ -31,16 +31,27 @@ if(NOT PICO_PLATFORM STREQUAL "rp2350-arm-s")
 endif()
 
 option(GPT_MATMUL_UNROLL4 "Use four-output matmul in model inference" OFF)
-option(GPT_FFN_FUSE_GELU "Fuse GELU into the residual FFN up-projection" ON)
+option(GPT_MODEL_V2 "Use the nanoGPT 768/128/64/4 model and profiling entrypoint" ON)
+option(GPT_FFN_FUSE_GELU "Fuse GELU into the residual FFN up-projection" OFF)
 option(GPT_ATTENTION_UNROLL4 "Unroll attention scores, mask and weighted values by four" OFF)
-option(GPT_PROFILE_ENABLED "Enable inference stage timing and SRAM bus diagnostics" OFF)
+option(GPT_PROFILE_ENABLED "Enable inference stage timing and SRAM bus diagnostics" ON)
 option(GPT_MULTICORE "Use a persistent core-1 worker for matmul, residual matmul and GELU" OFF)
 
 if(GPT_MULTICORE AND (GPT_FFN_FUSE_GELU OR NOT GPT_MATMUL_UNROLL4 OR NOT GPT_ATTENTION_UNROLL4))
     message(FATAL_ERROR "Multicore comparison requires separate GELU and both four-output unroll options.")
 endif()
 
-add_executable(PicoGPT pico_main.c pico_memory.c gpt_vocab.c)
+if(GPT_MODEL_V2)
+    if(PICO_DEFAULT_BINARY_TYPE STREQUAL "copy_to_ram")
+        message(FATAL_ERROR "The v2 model cannot fit in SRAM; use the default flash/XIP layout.")
+    endif()
+    if(GPT_MULTICORE)
+        message(FATAL_ERROR "The v2 profiling baseline is single-core; multicore is not validated yet.")
+    endif()
+    add_executable(PicoGPT v2_main.c pico_memory.c)
+else()
+    add_executable(PicoGPT pico_main.c pico_memory.c gpt_vocab.c)
+endif()
 target_include_directories(PicoGPT PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(PicoGPT pico_stdlib pico_rand hardware_clocks m)
 if(GPT_MULTICORE)
@@ -59,6 +70,7 @@ target_compile_definitions(PicoGPT PRIVATE
     GPT_ATTENTION_UNROLL4=$<BOOL:${GPT_ATTENTION_UNROLL4}>
     GPT_PROFILE_ENABLED=$<BOOL:${GPT_PROFILE_ENABLED}>
     GPT_MULTICORE=$<BOOL:${GPT_MULTICORE}>
+    GPT_MODEL_V2=$<BOOL:${GPT_MODEL_V2}>
 )
 target_link_options(PicoGPT PRIVATE -Wl,--print-memory-usage)
 

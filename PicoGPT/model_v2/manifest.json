@@ -1,0 +1,16 @@
+{
+  "tflite_sha256": "b30f9d211cc5bfb00ab5d3e5788f1bdfa92df06f3dbc6f877e9410e5e8a866c9",
+  "model_args": {
+    "block_size": 128,
+    "vocab_size": 768,
+    "n_layer": 2,
+    "n_head": 4,
+    "n_embd": 64,
+    "dropout": 0.0,
+    "bias": false
+  },
+  "weight_bytes": 625152,
+  "tflite_vs_supplied_max_abs_error": 7.569789886474609e-06,
+  "reference_top_token": 504,
+  "contract": "Unpadded context, positions start at zero; fixed TFLite input length 128."
+}

@@ -17,6 +17,7 @@ typedef struct {
     size_t size;           // Total size of the buffer
     size_t offset;         // Current offset in the buffer
     size_t alignment;      // Memory alignment (typically 4 or 8 bytes)
+    size_t peak;
 } Arena;
 
 /**
@@ -27,6 +28,7 @@ static inline void arena_init(Arena* arena, void* buffer, size_t size, size_t al
     arena->size = size;
     arena->offset = 0;
     arena->alignment = alignment;
+    arena->peak = 0;
 }
 
 /**
@@ -53,6 +55,7 @@ static inline void* arena_alloc(Arena* arena, size_t size) {
     
     void* ptr = arena->buffer + aligned_offset;
     arena->offset = aligned_offset + aligned_size;
+    if (arena->offset > arena->peak) arena->peak = arena->offset;
     
     // Zero the allocated memory
     // How necessary is this???
@@ -96,6 +99,7 @@ static inline float* arena_alloc_tensor_3d(Arena* arena, size_t dim1, size_t dim
  */
 static inline void arena_reset(Arena* arena) {
     arena->offset = 0;
+    arena->peak = 0;
 }
 
 /**
