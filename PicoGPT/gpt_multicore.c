@@ -11,7 +11,7 @@
 #error "Only compile gpt_multicore.c for a multicore build"
 #endif
 
-typedef enum { JOB_MATMUL, JOB_GELU } JobKind;
+typedef enum { JOB_MATMUL, JOB_GELU, JOB_PACKED } JobKind;
 
 typedef struct {
     JobKind kind;
@@ -33,6 +33,11 @@ static bool busy;
 static void execute(const CoreJob* job) {
     if (job->kind == JOB_GELU) {
         apply_gelu_single_core(job->output, job->rows);
+#if GPT_FFN_LAYOUT_EXPERIMENT
+    } else if (job->kind == JOB_PACKED) {
+        matmul_packed4(job->a, job->rows, job->inner, job->b, job->columns,
+                       job->residual, job->output);
+#endif
     } else if (job->residual) {
         matmul_with_residual_single_core(job->a, job->rows, job->inner,
                                         job->b, job->columns, job->residual, job->output);
@@ -112,3 +117,15 @@ void gpt_multicore_matmul(
 void gpt_multicore_gelu(float* data, size_t length) {
     run_job((CoreJob){JOB_GELU, NULL, NULL, NULL, data, length, 0, 0});
 }
+
+#if GPT_FFN_LAYOUT_EXPERIMENT
+void gpt_multicore_matmul_packed(
+    const float* a, size_t rows, size_t inner,
+    const float* b, size_t columns, const float* residual, float* output
+) {
+    if (columns % 4 != 0 || !inner || !columns) {
+        panic("Packed matmul requires nonzero inner/columns and four-lane output groups");
+    }
+    run_job((CoreJob){JOB_PACKED, a, b, residual, output, rows, inner, columns});
+}
+#endif

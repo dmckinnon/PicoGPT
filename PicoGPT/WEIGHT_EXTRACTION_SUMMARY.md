@@ -1,5 +1,29 @@
 # GPT TensorFlow Lite Weight Extraction Summary
 
+## v2 FFN layout experiment
+
+For the nanoGPT v2 model, `make extract-v2` generates the standard row-major
+headers in [`gpt_weights_v2`](gpt_weights_v2), plus offline-packed FFN constants
+guarded by `GPT_FFN_LAYOUT_EXPERIMENT`. Each 64x256 up matrix and 256x64 down
+matrix has 16,384 float32 values. Packing preserves those values and each
+output's reduction order:
+
+```text
+packed[group][input][lane] = row_major[input][4 * group + lane]
+```
+
+There are no padded lanes or runtime weight transposes. The experiment retains
+both layouts for a same-binary comparison; this duplicates 256 KiB of FFN
+constants in flash, not SRAM. Optional synchronous staging copies one matrix
+into a reusable 64 KiB SRAM buffer before dispatching both compute cores.
+See the [hardware comparison](../results/v2-ffn-packing-sram-benchmark.html).
+For normal inference, `GPT_FFN_STAGE_WEIGHTS` and
+`GPT_ATTENTION_STAGE_WEIGHTS` enable SRAM staging without the packing
+experiment or duplicate flash constants. Both retain row-major layout and
+share a single 64 KiB buffer; attention copies 48 KiB of QKV weights and
+16 KiB of output-projection weights per block.
+The following sections describe the original character model.
+
 ## Scope and architecture
 
 The standalone C implementation reproduces the optimized, bundled

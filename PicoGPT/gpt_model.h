@@ -85,6 +85,14 @@ static inline float* transformer_layer(
         ffn_down = (const float*)layer2_ffn_down;
     }
     
+#if GPT_FFN_LAYOUT_EXPERIMENT
+    if (gpt_ffn_weight_mode & 1) {
+        ffn_up = layer_idx == 0 ? (const float*)layer1_ffn_up_packed :
+                                 (const float*)layer2_ffn_up_packed;
+        ffn_down = layer_idx == 0 ? (const float*)layer1_ffn_down_packed :
+                                   (const float*)layer2_ffn_down_packed;
+    }
+#endif
     // Self-attention with residual connection
     float* attn_output = attention_with_residual(
         arena, input, attn_qkv, attn_out, ln_gamma_1, ln_beta_1,
@@ -414,6 +422,9 @@ static inline size_t estimate_memory_usage(const GPTConfig* config, size_t seq_l
 #if GPT_MODEL_V2
     size_t states = seq_len * config->embed_dim * sizeof(float);
     size_t attention = 8 * states + seq_len * seq_len * sizeof(float);
+#if GPT_ATTENTION_UNROLL4
+    attention += 4 * states / config->num_heads;
+#endif
     size_t ffn = 3 * states + seq_len * config->ffn_dim * sizeof(float);
     size_t head = states + (config->embed_dim + config->vocab_size) * sizeof(float);
     size_t peak = attention > ffn ? attention : ffn;

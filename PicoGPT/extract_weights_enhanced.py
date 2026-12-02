@@ -268,8 +268,12 @@ def generate_v2_headers(weights, output_dir):
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
 
-    def array(name):
+    def array(name, packed=False):
         data = weights[name][2]
+        if packed:
+            inner, columns = data.shape
+            data = data.reshape(inner, columns // 4, 4).transpose(1, 0, 2).reshape(-1, 4)
+            name += "_packed"
         shape = "".join(f"[{size}]" for size in data.shape)
         rows = data.reshape(-1, data.shape[-1])
         values = []
@@ -304,6 +308,9 @@ static inline float softmax_stable(float x, float max_val) {
     for layer in (1, 2):
         groups[f"gpt_layer{layer}.h"] = "".join(
             array(name) for name in weights if name.startswith(f"layer{layer}_"))
+        groups[f"gpt_layer{layer}.h"] += "#if GPT_FFN_LAYOUT_EXPERIMENT\n" + "".join(
+            array(f"layer{layer}_ffn_{direction}", packed=True)
+            for direction in ("up", "down")) + "#endif\n"
     groups["gpt_weights.h"] = "".join(f'#include "{name}"\n' for name in groups)
     for name, text in groups.items():
         guard = "GPT_V2_" + name.upper().replace(".", "_")

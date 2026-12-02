@@ -11,6 +11,8 @@ SOURCE = main.c
 
 # Header dependencies
 HEADERS = arena_allocator.h \
+          gpt_ffn_layout.h \
+          gpt_weight_staging.h \
           gpt_weights_select.h \
           gpt_multicore.h \
           gpt_profile.h \
@@ -111,6 +113,47 @@ profile-v2: build/v2_profile
 test-v2: build/v2_profile
 	$(PYTHON) -B -m unittest discover -s tests -p test_v2.py -v
 
+build/v2_profile_optimized: v2_main.c gpt_multicore.c $(HEADERS) $(V2_HEADERS) tests/multicore_sdk.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -std=c11 -ffp-contract=off -DGPT_MODEL_V2=1 \
+	    -DGPT_PROFILE_ENABLED=1 -DGPT_FFN_FUSE_GELU=0 -DGPT_MATMUL_UNROLL4=1 \
+	    -DGPT_ATTENTION_UNROLL4=1 -DGPT_MULTICORE=1 -pthread -Itests/multicore_sdk \
+	    -o $@ v2_main.c gpt_multicore.c tests/multicore_sdk.c $(LDFLAGS)
+
+test-v2-optimized: build/v2_profile_optimized
+	V2_EXECUTABLE="$(CURDIR)/build/v2_profile_optimized" V2_EXPECTED_PEAK=360448 \
+	    $(PYTHON) -B -m unittest discover -s tests -p test_v2.py -v
+
+build/v2_weight_experiment: v2_main.c gpt_multicore.c $(HEADERS) $(V2_HEADERS) tests/multicore_sdk.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -std=c11 -ffp-contract=off -DGPT_MODEL_V2=1 \
+	    -DGPT_PROFILE_ENABLED=1 -DGPT_FFN_FUSE_GELU=0 -DGPT_MATMUL_UNROLL4=1 \
+	    -DGPT_ATTENTION_UNROLL4=1 -DGPT_MULTICORE=1 -DGPT_FFN_LAYOUT_EXPERIMENT=1 \
+	    -pthread -Itests/multicore_sdk -o $@ v2_main.c gpt_multicore.c tests/multicore_sdk.c $(LDFLAGS)
+
+test-v2-weights: build/v2_weight_experiment
+	@set -e; for mode in row_flash packed_flash row_sram packed_sram row_sram_attn; do \
+	    V2_EXECUTABLE="$(CURDIR)/build/v2_weight_experiment" V2_EXPECTED_PEAK=360448 \
+	    V2_WEIGHT_MODE="$$mode" V2_WEIGHT_EXPERIMENT=1 \
+	    $(PYTHON) -B -m unittest discover -s tests -p test_v2.py -v; \
+	done
+
+build/v2_profile_staged: STAGED_ATTENTION=1
+build/v2_profile_ffn_staged: STAGED_ATTENTION=0
+build/v2_profile_staged build/v2_profile_ffn_staged: v2_main.c gpt_multicore.c $(HEADERS) $(V2_HEADERS) tests/multicore_sdk.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -std=c11 -ffp-contract=off -DGPT_MODEL_V2=1 \
+	    -DGPT_PROFILE_ENABLED=1 -DGPT_FFN_FUSE_GELU=0 -DGPT_MATMUL_UNROLL4=1 \
+	    -DGPT_ATTENTION_UNROLL4=1 -DGPT_MULTICORE=1 \
+	    -DGPT_FFN_STAGE_WEIGHTS=1 -DGPT_ATTENTION_STAGE_WEIGHTS=$(STAGED_ATTENTION) \
+	    -pthread -Itests/multicore_sdk -o $@ v2_main.c gpt_multicore.c tests/multicore_sdk.c $(LDFLAGS)
+
+test-v2-staged: build/v2_profile_staged build/v2_profile_ffn_staged
+	V2_EXECUTABLE="$(CURDIR)/build/v2_profile_ffn_staged" V2_EXPECTED_PEAK=360448 V2_COPY_CALLS=2 \
+	    $(PYTHON) -B -m unittest discover -s tests -p test_v2.py -v
+	V2_EXECUTABLE="$(CURDIR)/build/v2_profile_staged" V2_EXPECTED_PEAK=360448 V2_COPY_CALLS=4 \
+	    $(PYTHON) -B -m unittest discover -s tests -p test_v2.py -v
+
 # Create a minimal version (single header file)
 single-header: $(HEADERS) $(SOURCE)
 	@echo "Creating single header file..."
@@ -195,6 +238,7 @@ help:
 	@echo "  extract-weights - Regenerate C headers from the TFLite graph"
 	@echo "  extract-v2   - Extract nanoGPT v2 weights and validation assets"
 	@echo "  test-v2      - Check v2 logits, context handling and operation profiles"
+	@echo "  test-v2-optimized - Check prior unrolled, dual-core runtime on v2"
 	@echo "  profile-v2   - Run native per-block operation profiling"
 	@echo "  profile      - Build with profiling and generate report"
 	@echo "  memcheck     - Run with valgrind memory checking"
@@ -209,4 +253,4 @@ help:
 	@echo "  install      - Install to system (requires sudo)"
 	@echo "  help         - Show this help message"
 
-.PHONY: all debug run run-debug clean single-header single check-headers sizes docs perf-test install help memcheck static-check profile test-O0 test-O1 test-O2 test-O3 test quick-test parity-test extract-weights extract-v2 profile-v2 test-v2
+.PHONY: all debug run run-debug clean single-header single check-headers sizes docs perf-test install help memcheck static-check profile test-O0 test-O1 test-O2 test-O3 test quick-test parity-test extract-weights extract-v2 profile-v2 test-v2 test-v2-optimized test-v2-weights test-v2-staged

@@ -161,6 +161,33 @@ static inline void matmul_unroll4(
     }
 }
 
+/* Packed columns must be a multiple of four; exact output == residual is supported. */
+static inline void matmul_packed4(
+    const float* a, size_t rows, size_t inner, const float* packed,
+    size_t columns, const float* residual, float* output
+) {
+    for (size_t i = 0; i < rows; i++) {
+        for (size_t j = 0; j < columns; j += 4) {
+            const float* weights = packed + j * inner;
+            const float* row = a + i * inner;
+            float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+            for (size_t k = 0; k < inner; k++) {
+                float value = row[k];
+                sum0 += value * weights[0];
+                sum1 += value * weights[1];
+                sum2 += value * weights[2];
+                sum3 += value * weights[3];
+                weights += 4;
+            }
+            size_t index = i * columns + j;
+            output[index] = residual ? sum0 + residual[index] : sum0;
+            output[index + 1] = residual ? sum1 + residual[index + 1] : sum1;
+            output[index + 2] = residual ? sum2 + residual[index + 2] : sum2;
+            output[index + 3] = residual ? sum3 + residual[index + 3] : sum3;
+        }
+    }
+}
+
 /* C must not overlap A or B; exact C == residual is supported. */
 static inline void matmul_with_residual_single_core(
     const float* A, size_t rows_a, size_t cols_a,

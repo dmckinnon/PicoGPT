@@ -57,7 +57,199 @@ On USB connection, firmware checks the reference and profiles automatically;
 `/profile` repeats the run. This is a profiling bring-up target, **not** the old
 character prompt UI, and uses the bundled input rather than on-device BPE.
 Hardware timing and runtime stack/heap watermarks still require the board.
-Multicore v2 is intentionally rejected until separately validated.
+`/generate` benchmarks 100 greedy new tokens after the supplied 128-token
+context, cropping one token each step and restarting positions at zero. There
+is no KV cache: every generated token recomputes the entire 128-token window.
+It reports inference/validation time, greedy selection, total rolling-loop
+time, output IDs and arena peak. Timing excludes the initial reference check,
+tokenization, decoding and printing. Stage capture is disabled, but this is
+still a profiling-instrumented build. The host equivalent is
+`PicoGPT/build/v2_profile_optimized generate`; tests compare all 100 IDs to
+TFLite.
+The prior optimized compute configuration is now available for comparison:
+four-output matmul and attention, a persistent dual-core worker, separate GELU,
+and the final-position-only head. It retains flash/XIP weights; the old
+whole-image SRAM placement cannot fit this model. Attention packs one head at
+a time to reuse the existing unrolled and dual-core kernels, increasing the
+arena to 352 KiB. Packing costs are included in total inference time and the
+profile's other/allocator category.
+
+```sh
+cmake -S PicoGPT -B PicoGPT/build/v2-pico-optimized-profile \
+  -DPICO_SDK_PATH="$HOME/.pico-sdk/sdk/2.3.1" \
+  -DPICO_TOOLCHAIN_PATH="$HOME/.pico-sdk/toolchain/15_2_Rel1" \
+  -DGPT_MODEL_V2=ON -DGPT_PROFILE_ENABLED=ON \
+  -DGPT_MATMUL_UNROLL4=ON -DGPT_ATTENTION_UNROLL4=ON \
+  -DGPT_MULTICORE=ON -DGPT_FFN_FUSE_GELU=OFF
+cmake --build PicoGPT/build/v2-pico-optimized-profile -j2
+make -C PicoGPT test-v2 test-v2-optimized PYTHON=./gpt_venv/bin/python
+```
+
+Host dual-core tests use the existing pthread-backed SDK shims and actual
+dispatcher. They test numerical agreement but do not simulate flash contention
+or measure the second core's stack watermark.
+See the [initial benchmark](results/v2-initial-benchmark.html) and
+[previous optimized runtime comparison](results/v2-previous-optimized-benchmark.html)
+for board measurements and raw captures. At 128 context tokens, the optimized
+150 MHz run averaged 1.761 s versus the initial 5.637 s (3.20x speedup); both
+used 20 instrumented runs and passed the reference check.
+
+### Weight-staged inference runtime
+
+SRAM weight staging is now available independently of the packing experiment:
+`GPT_FFN_STAGE_WEIGHTS` stages both FFN up/down projections, and
+`GPT_ATTENTION_STAGE_WEIGHTS` stages QKV and attention-output projections.
+Both use original row-major weights and the existing dual-core kernels.
+They share **one 64 KiB buffer**, rather than allocating one per operation.
+The experimental packed constants are not linked into this configuration.
+
+| Projection, per block | Weight shape | Copy size |
+|---|---|---:|
+| FFN up | 64 x 256 | 64 KiB |
+| FFN down | 256 x 64 | 64 KiB |
+| Combined QKV | 3 x 64 x 64 | 48 KiB |
+| Attention output | 64 x 64 | 16 KiB |
+
+With both options enabled, eight copies transfer 384 KiB per inference across
+the two blocks. Copy time is included in total inference and reported as
+`weight_copy`, outside projection compute timings. Copies remain synchronous:
+core 0 copies while core 1 waits, then both compute. There is no overlapped
+prefetch or DMA. Attention scores and Q/K/V activations already live in SRAM;
+this option changes only the constant projection weights. Embedding/head
+weights remain in flash.
+
+```sh
+cmake -S PicoGPT -B PicoGPT/build/v2-pico-staged-profile \
+  -DPICO_SDK_PATH="$HOME/.pico-sdk/sdk/2.3.1" \
+  -DPICO_TOOLCHAIN_PATH="$HOME/.pico-sdk/toolchain/15_2_Rel1" \
+  -DGPT_MODEL_V2=ON -DGPT_PROFILE_ENABLED=ON \
+  -DGPT_MATMUL_UNROLL4=ON -DGPT_ATTENTION_UNROLL4=ON \
+  -DGPT_MULTICORE=ON -DGPT_FFN_FUSE_GELU=OFF \
+  -DGPT_FFN_STAGE_WEIGHTS=ON -DGPT_ATTENTION_STAGE_WEIGHTS=ON \
+  -DGPT_FFN_LAYOUT_EXPERIMENT=OFF
+cmake --build PicoGPT/build/v2-pico-staged-profile -j2
+make -C PicoGPT test-v2-staged PYTHON=./gpt_venv/bin/python
+```
+
+Staging options default to OFF to preserve the original baseline targets;
+the command above explicitly enables the staged runtime. Startup checks the
+reference and profiles automatically; `/profile` and `/generate` use the
+configured staging options. Host executables are `build/v2_profile_ffn_staged`
+and `build/v2_profile_staged` (FFN plus attention). Tests check both against
+TFLite, including 100-token continuations and per-block copy call counts.
+
+See the [weight-staging benchmark](results/v2-weight-staging-benchmark.html)
+for a same-binary flash/FFN-only/FFN-plus-attention comparison and a separate
+measurement of the deployed non-experimental firmware.
+
+At 128 context tokens, the matched experiment measured **1,743.76 ms** with
+flash weights, **529.97 ms** with FFN-only staging, and **488.68 ms** with FFN
+plus attention staging. Attention staging saves another **7.79%** of total
+latency, including its extra copies. Two passes agree within 0.007%.
+The separately linked, deployed non-experimental build measures **486.19 ms**;
+all board reference checks pass. Both staging options are enabled on the
+flashed board. These are 20-run inference averages at 150 MHz, not newly
+measured generation throughput.
+
+### FFN packing and SRAM staging experiment
+
+The [packing/staging comparison](results/v2-ffn-packing-sram-benchmark.html)
+tests four runtime-selectable modes in one binary: original or offline-packed
+FFN weights, each read from flash or copied into SRAM. This avoids comparing
+differently linked executables. At 128 context tokens the first pass measured:
+
+| FFN weights | Inference | Speedup over matched baseline |
+|---|---:|---:|
+| Original, flash | 2.087 s | 1.00x |
+| Packed, flash | 1.293 s | 1.61x |
+| Original, SRAM | 0.540 s | 3.86x |
+| Packed, SRAM | 0.555 s | 3.76x |
+
+These are 20-run instrumented board averages at 150 MHz, not end-to-end
+generation measurements. All modes passed the 768-logit reference check.
+Packing helps flash access; the original layout is slightly faster once staged
+in SRAM. This does not isolate cache misses or prove that large address
+increments themselves are slower.
+
+Packing is generated offline as `[output_group][input_dimension][4 lanes]`.
+Staging copies one 64 KiB matrix before each projection and reuses it across
+all context rows. The synchronous worker completes on both cores before the
+buffer is overwritten. Four copies total 256 KiB and about 12.30 ms per
+inference, **included** in the SRAM figures and reported as `weight_copy`.
+There is no background prefetch or DMA. The activation arena remains 352 KiB;
+staging adds 64 KiB. The experimental binary retains both layouts (256 KiB
+extra flash) and reserves the staging buffer in every mode.
+
+Regenerate with `make -C PicoGPT extract-v2`, then configure the optimized
+firmware command above with build directory
+`PicoGPT/build/v2-pico-weight-experiment` and add
+`-DGPT_FFN_LAYOUT_EXPERIMENT=ON`. The experiment is off by default. After
+flashing, startup waits for USB commands: `/weights` checks and profiles all
+four modes in the table's order. `/profile` and `/generate` use the current
+mode, which is packed SRAM after `/weights`; reset restores original flash.
+The [report](results/v2-ffn-packing-sram-benchmark.html) includes complete
+commands, two hardware captures, operation splits and exact binary hashes.
+
+```sh
+make -C PicoGPT test-v2-weights PYTHON=./gpt_venv/bin/python
+PicoGPT/build/v2_weight_experiment weights
+# Individual host logits, with the same input/output format as probe:
+PicoGPT/build/v2_weight_experiment row_sram input.i32 output.f32
+```
+
+The tests exercise random/full and short contexts, 100-step greedy
+continuations and copy accounting for all four experimental modes.
+The experiment also supports `/staging` (host: `staging`) to compare original
+flash, FFN-only staging and FFN-plus-attention staging in the same binary.
+The host `row_sram_attn input.i32 output.f32` command tests the last mode;
+`/staging` leaves that mode active until another experiment or reset.
+
+#### Interpreting the SRAM packing slowdown
+
+SRAM weight accesses bypass the flash/XIP cache, so packing loses its main
+flash-locality advantage. Equal-cost data accesses do not guarantee identical
+kernel timings, however: the instructions still execute from cached flash.
+In the measured experimental ELF, both inner loops perform five float loads,
+four multiplies and four additions, but their pointer updates differ:
+
+```asm
+; Row-major: add the precomputed stride, 16-bit instruction
+add    r7, r5
+; Packed: advance by 16 bytes, 32-bit instruction
+add.w  r3, r3, #16
+```
+
+The row-major reduction loop occupies 58 bytes versus 60 for packed. A wider
+instruction does not automatically take another cycle, but instruction-fetch
+alignment/density can affect timing. Different dual-core SRAM-bank contention
+is another possibility. **Neither explanation has been isolated experimentally.**
+The measured SRAM FFN compute totals are 169.46 ms row-major versus 183.95 ms
+packed (about 8.5% slower); whole-inference latency differs by about 2.7%.
+These results do not establish an inherent cost for contiguous SRAM accesses.
+Running both kernels from SRAM, then comparing single-core execution, would
+help separate instruction-fetch effects from data-bank contention.
+
+#### Staging is synchronous, not overlapped prefetch
+
+The current execution order in each block is:
+
+```text
+Copy up weights:     core 0 memcpy; core 1 waiting
+FFN up projection:   both cores compute
+GELU:                both cores compute
+Copy down weights:   core 0 memcpy; core 1 waiting
+FFN down + residual: both cores compute
+```
+
+Each worker job is joined before the next stage. Copies do not overlap
+attention, GELU, another projection or another layer, and do not use DMA.
+The single staging buffer cannot be overwritten while either core is still
+reading it. Thus copying uses one core, not both, but blocks progress through
+the model. The measured four-copy total is 12.30 ms per full inference, about
+2.3% of the fastest 540.05 ms result. Perfectly hiding those copies could save
+at most that time if compute timings stayed unchanged; real overlap may add
+memory-bus contention.
+
 For the original firmware/UI, configure `GPT_MODEL_V2=OFF`,
 `GPT_PROFILE_ENABLED=OFF`, and `GPT_FFN_FUSE_GELU=ON`. The original host
 `make` targets still use the character model.

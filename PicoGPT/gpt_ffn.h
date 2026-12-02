@@ -8,6 +8,7 @@
 #ifndef GPT_FFN_FUSE_GELU
 #define GPT_FFN_FUSE_GELU 1
 #endif
+#include "gpt_ffn_layout.h"
 
 #if GPT_MULTICORE && GPT_FFN_FUSE_GELU
 #error "Multicore FFN requires GPT_FFN_FUSE_GELU=0 so GELU can be dispatched separately"
@@ -81,6 +82,9 @@ static inline void ffn_forward_add_residual(
     size_t total_elements
 ) {
     (void)total_elements;
+#if GPT_FFN_STAGE_WEIGHTS || GPT_FFN_LAYOUT_EXPERIMENT
+    up_weights = gpt_ffn_prepare_weights(up_weights);
+#endif
     GPT_PROFILE_BEGIN(GPT_STAGE_FFN_UP);
 #if GPT_FFN_FUSE_GELU
     for (size_t i = 0; i < seq_len; i++) {
@@ -112,7 +116,11 @@ static inline void ffn_forward_add_residual(
     }
     GPT_PROFILE_END(GPT_STAGE_FFN_UP);
 #else
+#if GPT_FFN_LAYOUT_EXPERIMENT
+    gpt_ffn_matmul(input, seq_len, embed_dim, up_weights, ffn_dim, NULL, hidden);
+#else
     matmul(input, seq_len, embed_dim, up_weights, ffn_dim, hidden);
+#endif
     GPT_PROFILE_END(GPT_STAGE_FFN_UP);
     GPT_PROFILE_BEGIN(GPT_STAGE_GELU);
     apply_gelu(hidden, seq_len * ffn_dim);
@@ -120,8 +128,15 @@ static inline void ffn_forward_add_residual(
 #endif
 
     /* The up-projection has completed on both cores before input is reused. */
+#if GPT_FFN_STAGE_WEIGHTS || GPT_FFN_LAYOUT_EXPERIMENT
+    down_weights = gpt_ffn_prepare_weights(down_weights);
+#endif
     GPT_PROFILE_BEGIN(GPT_STAGE_FFN_DOWN_RESIDUAL);
+#if GPT_FFN_LAYOUT_EXPERIMENT
+    gpt_ffn_matmul(hidden, seq_len, ffn_dim, down_weights, embed_dim, residual_input, output);
+#else
     matmul_with_residual(hidden, seq_len, ffn_dim, down_weights, embed_dim, residual_input, output);
+#endif
     GPT_PROFILE_END(GPT_STAGE_FFN_DOWN_RESIDUAL);
 }
 

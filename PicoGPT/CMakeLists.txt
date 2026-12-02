@@ -36,6 +36,15 @@ option(GPT_FFN_FUSE_GELU "Fuse GELU into the residual FFN up-projection" OFF)
 option(GPT_ATTENTION_UNROLL4 "Unroll attention scores, mask and weighted values by four" OFF)
 option(GPT_PROFILE_ENABLED "Enable inference stage timing and SRAM bus diagnostics" ON)
 option(GPT_MULTICORE "Use a persistent core-1 worker for matmul, residual matmul and GELU" OFF)
+option(GPT_FFN_LAYOUT_EXPERIMENT "Compare row/packed FFN weights in flash/SRAM in one binary" OFF)
+option(GPT_FFN_STAGE_WEIGHTS "Stage each v2 FFN projection in a shared SRAM buffer" OFF)
+option(GPT_ATTENTION_STAGE_WEIGHTS "Stage v2 QKV and attention output weights in shared SRAM" OFF)
+if((GPT_FFN_STAGE_WEIGHTS OR GPT_ATTENTION_STAGE_WEIGHTS) AND NOT GPT_MODEL_V2)
+    message(FATAL_ERROR "Weight staging requires the v2 model.")
+endif()
+if(GPT_FFN_LAYOUT_EXPERIMENT AND (NOT GPT_MODEL_V2 OR GPT_FFN_FUSE_GELU OR NOT GPT_PROFILE_ENABLED))
+    message(FATAL_ERROR "FFN layout experiment requires v2, profiling and separate GELU.")
+endif()
 
 if(GPT_MULTICORE AND (GPT_FFN_FUSE_GELU OR NOT GPT_MATMUL_UNROLL4 OR NOT GPT_ATTENTION_UNROLL4))
     message(FATAL_ERROR "Multicore comparison requires separate GELU and both four-output unroll options.")
@@ -44,9 +53,6 @@ endif()
 if(GPT_MODEL_V2)
     if(PICO_DEFAULT_BINARY_TYPE STREQUAL "copy_to_ram")
         message(FATAL_ERROR "The v2 model cannot fit in SRAM; use the default flash/XIP layout.")
-    endif()
-    if(GPT_MULTICORE)
-        message(FATAL_ERROR "The v2 profiling baseline is single-core; multicore is not validated yet.")
     endif()
     add_executable(PicoGPT v2_main.c pico_memory.c)
 else()
@@ -71,6 +77,9 @@ target_compile_definitions(PicoGPT PRIVATE
     GPT_PROFILE_ENABLED=$<BOOL:${GPT_PROFILE_ENABLED}>
     GPT_MULTICORE=$<BOOL:${GPT_MULTICORE}>
     GPT_MODEL_V2=$<BOOL:${GPT_MODEL_V2}>
+    GPT_FFN_LAYOUT_EXPERIMENT=$<BOOL:${GPT_FFN_LAYOUT_EXPERIMENT}>
+    GPT_FFN_STAGE_WEIGHTS=$<BOOL:${GPT_FFN_STAGE_WEIGHTS}>
+    GPT_ATTENTION_STAGE_WEIGHTS=$<BOOL:${GPT_ATTENTION_STAGE_WEIGHTS}>
 )
 target_link_options(PicoGPT PRIVATE -Wl,--print-memory-usage)
 

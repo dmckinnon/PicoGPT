@@ -15,6 +15,12 @@ void gpt_multicore_matmul(
     const float* b, size_t columns, const float* residual, float* output
 );
 void gpt_multicore_gelu(float* data, size_t length);
+#if GPT_FFN_LAYOUT_EXPERIMENT
+void gpt_multicore_matmul_packed(
+    const float* a, size_t rows, size_t inner,
+    const float* b, size_t columns, const float* residual, float* output
+);
+#endif
 #else
 static inline void gpt_multicore_init(void) {}
 #endif

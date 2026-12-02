@@ -5,6 +5,7 @@
 #include "gpt_utils.h"
 #include "gpt_weights_select.h"
 #include "gpt_profile.h"
+#include "gpt_weight_staging.h"
 
 #ifndef GPT_ATTENTION_UNROLL4
 #define GPT_ATTENTION_UNROLL4 0
@@ -218,6 +219,10 @@ static inline float* multi_head_attention(
     }
     
     // Step 1: QKV Projection
+#if GPT_ATTENTION_STAGE_WEIGHTS || GPT_FFN_LAYOUT_EXPERIMENT
+    qkv_weights = gpt_attention_prepare_weights(
+        qkv_weights, 3 * embed_dim * embed_dim * sizeof(float));
+#endif
     GPT_PROFILE_BEGIN(GPT_STAGE_QKV);
     qkv_projection(input, qkv_weights, query, key, value, seq_len, embed_dim);
     GPT_PROFILE_END(GPT_STAGE_QKV);
@@ -229,8 +234,32 @@ static inline float* multi_head_attention(
 #else
     /* Q/K/V remain [sequence, embedding]; reuse one score matrix per head. */
     const size_t head_dim = embed_dim / NUM_HEADS;
+#if GPT_ATTENTION_UNROLL4
+    /* Pack one head so the existing unrolled/dual-core kernels can be reused. */
+    float* head_query = arena_alloc_tensor_2d(arena, seq_len, head_dim);
+    float* head_key = arena_alloc_tensor_2d(arena, seq_len, head_dim);
+    float* head_value = arena_alloc_tensor_2d(arena, seq_len, head_dim);
+    float* head_output = arena_alloc_tensor_2d(arena, seq_len, head_dim);
+    if (!head_query || !head_key || !head_value || !head_output) return NULL;
+#endif
     for (size_t head = 0; head < NUM_HEADS; head++) {
         const size_t offset = head * head_dim;
+#if GPT_ATTENTION_UNROLL4
+        for (size_t i = 0; i < seq_len; i++) {
+            memcpy(head_query + i * head_dim, query + i * embed_dim + offset,
+                   head_dim * sizeof(float));
+            memcpy(head_key + i * head_dim, key + i * embed_dim + offset,
+                   head_dim * sizeof(float));
+            memcpy(head_value + i * head_dim, value + i * embed_dim + offset,
+                   head_dim * sizeof(float));
+        }
+        scaled_dot_product_attention(head_query, head_key, head_value, head_output,
+                                     attention_scores, seq_len, head_dim);
+        for (size_t i = 0; i < seq_len; i++) {
+            memcpy(attention_output + i * embed_dim + offset, head_output + i * head_dim,
+                   head_dim * sizeof(float));
+        }
+#else
         GPT_PROFILE_BEGIN(GPT_STAGE_SCORES);
         for (size_t i = 0; i < seq_len; i++) {
             for (size_t j = 0; j < seq_len; j++) {
@@ -262,10 +291,15 @@ static inline float* multi_head_attention(
             }
         }
         GPT_PROFILE_END(GPT_STAGE_WEIGHTED_VALUES);
+#endif
     }
 #endif
     
     // Step 3: Output Projection
+#if GPT_ATTENTION_STAGE_WEIGHTS || GPT_FFN_LAYOUT_EXPERIMENT
+    output_weights = gpt_attention_prepare_weights(
+        output_weights, embed_dim * embed_dim * sizeof(float));
+#endif
     GPT_PROFILE_BEGIN(GPT_STAGE_ATTN_PROJECTION);
     attention_output_projection(attention_output, output_weights, final_output, 
                                seq_len, embed_dim);

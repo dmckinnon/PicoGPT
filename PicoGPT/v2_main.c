@@ -20,11 +20,26 @@
 #include "pico/stdlib.h"
 #include "pico/stdio_usb.h"
 #include "pico_memory.h"
+#include "hardware/clocks.h"
 #endif
 
+#if GPT_ATTENTION_UNROLL4
+#define ARENA_SIZE (352 * 1024)
+#else
 #define ARENA_SIZE (320 * 1024)
+#endif
 #define PROFILE_RUNS 20
 static _Alignas(8) uint8_t arena_memory[ARENA_SIZE];
+#if GPT_FFN_STAGE_WEIGHTS || GPT_ATTENTION_STAGE_WEIGHTS || GPT_FFN_LAYOUT_EXPERIMENT
+_Alignas(16) float gpt_weight_staging[EMBED_DIM * FFN_DIM];
+#endif
+#if GPT_FFN_LAYOUT_EXPERIMENT
+unsigned gpt_ffn_weight_mode;
+bool gpt_stage_attention_weights;
+static const char* const weight_modes[GPT_FFN_MODE_COUNT] = {
+    "row_flash", "packed_flash", "row_sram", "packed_sram"
+};
+#endif
 
 #if GPT_PROFILE_ENABLED
 static bool capture;
@@ -103,7 +118,10 @@ static bool profile(Arena* arena) {
 #else
         "ffn_up",
 #endif
-        "gelu", "ffn_down_residual", "final_norm", "logits"
+        "gelu", "ffn_down_residual", "final_norm", "logits",
+#if GPT_FFN_STAGE_WEIGHTS || GPT_ATTENTION_STAGE_WEIGHTS || GPT_FFN_LAYOUT_EXPERIMENT
+        "weight_copy",
+#endif
     };
     const size_t lengths[] = {1, 32, 64, MAX_SEQ_LEN};
     if (!check_reference(arena)) return false;
@@ -150,6 +168,80 @@ static bool profile(Arena* arena) {
 #endif
 }
 
+#if GPT_FFN_LAYOUT_EXPERIMENT
+static bool weight_experiment(Arena* arena) {
+    gpt_stage_attention_weights = false;
+    for (unsigned mode = 0; mode < GPT_FFN_MODE_COUNT; mode++) {
+        gpt_ffn_weight_mode = mode;
+        printf("\nWeight mode: %s copy_bytes_per_inference=%u\n", weight_modes[mode],
+               mode >= GPT_FFN_ROW_SRAM ? 4u * (unsigned)sizeof(gpt_weight_staging) : 0u);
+        if (!profile(arena)) return false;
+    }
+    printf("Weight experiment complete.\n");
+    return true;
+}
+
+static bool staging_experiment(Arena* arena) {
+    static const char* const names[] = {"flash", "ffn_sram", "ffn_attention_sram"};
+    for (unsigned mode = 0; mode < 3; mode++) {
+        gpt_ffn_weight_mode = mode ? GPT_FFN_ROW_SRAM : GPT_FFN_ROW_FLASH;
+        gpt_stage_attention_weights = mode == 2;
+        unsigned bytes = mode ? 4u * (unsigned)sizeof(gpt_weight_staging) : 0u;
+        if (mode == 2) bytes += 8u * EMBED_DIM * EMBED_DIM * sizeof(float);
+        printf("\nStaging mode: %s copy_bytes_per_inference=%u\n", names[mode], bytes);
+        if (!profile(arena)) return false;
+    }
+    printf("Staging experiment complete.\n");
+    return true;
+}
+#endif
+
+static bool generate_benchmark(Arena* arena) {
+#if GPT_PROFILE_ENABLED
+    const size_t count = 100;
+    int32_t context[MAX_SEQ_LEN];
+    int32_t generated[100];
+    memcpy(context, reference_tokens, sizeof(context));
+    if (!check_reference(arena)) return false;
+    capture = false;
+    printf("Generation start: new_tokens=%zu initial_context=%d rolling_window=%d greedy=1 kv_cache=0\n",
+           count, MAX_SEQ_LEN, MAX_SEQ_LEN);
+    uint64_t inference_us = 0, selection_us = 0;
+    size_t peak = 0;
+    uint64_t start = gpt_profile_now();
+    for (size_t step = 0; step < count; step++) {
+        uint64_t before = gpt_profile_now();
+        float* logits = infer(arena, context, MAX_SEQ_LEN);
+        inference_us += gpt_profile_now() - before;
+        if (!logits) return false;
+        if (arena->peak > peak) peak = arena->peak;
+        before = gpt_profile_now();
+        size_t next = 0;
+        for (size_t i = 1; i < VOCAB_SIZE; i++) {
+            if (logits[i] > logits[next]) next = i;
+        }
+        selection_us += gpt_profile_now() - before;
+        generated[step] = (int32_t)next;
+        memmove(context, context + 1, (MAX_SEQ_LEN - 1) * sizeof(*context));
+        context[MAX_SEQ_LEN - 1] = (int32_t)next;
+    }
+    uint64_t total_us = gpt_profile_now() - start;
+    printf("Generated IDs:");
+    for (size_t i = 0; i < count; i++) printf(" %" PRId32, generated[i]);
+    printf("\nGeneration complete: tokens=%zu inference_validation_us=%" PRIu64
+           " greedy_selection_us=%" PRIu64 " total_us=%" PRIu64
+           " average_ms=%.3f tokens_per_second=%.6f arena_peak=%zu\n",
+           count, inference_us, selection_us, total_us, (double)total_us / count / 1000,
+           total_us ? (double)count * 1000000 / total_us : 0.0, peak);
+    printf("Timing excludes reference check, tokenization, decoding and printing; profiling build, stage capture disabled.\n");
+    return true;
+#else
+    (void)arena;
+    printf("ERROR: timed generation requires GPT_PROFILE_ENABLED=1\n");
+    return false;
+#endif
+}
+
 #ifndef PICO_ON_DEVICE
 static bool probe(Arena* arena, const char* input_path, const char* output_path) {
     int32_t tokens[MAX_SEQ_LEN];
@@ -181,13 +273,42 @@ static bool probe(Arena* arena, const char* input_path, const char* output_path)
 }
 
 int main(int argc, char** argv) {
+    gpt_multicore_init();
     Arena arena;
     arena_init(&arena, arena_memory, sizeof(arena_memory), 8);
+#if GPT_FFN_LAYOUT_EXPERIMENT
+    if (argc == 2 && strcmp(argv[1], "staging") == 0) {
+        return staging_experiment(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 4 && strcmp(argv[1], "row_sram_attn") == 0) {
+        gpt_ffn_weight_mode = GPT_FFN_ROW_SRAM;
+        gpt_stage_attention_weights = true;
+        return probe(&arena, argv[2], argv[3]) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 2 && strcmp(argv[1], "weights") == 0) {
+        return weight_experiment(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 4) {
+        for (unsigned mode = 0; mode < GPT_FFN_MODE_COUNT; mode++) {
+            if (strcmp(argv[1], weight_modes[mode]) == 0) {
+                gpt_ffn_weight_mode = mode;
+                return probe(&arena, argv[2], argv[3]) ? EXIT_SUCCESS : EXIT_FAILURE;
+            }
+        }
+    }
+#endif
     if (argc == 4 && strcmp(argv[1], "probe") == 0) {
         return probe(&arena, argv[2], argv[3]) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    if (argc == 2 && strcmp(argv[1], "generate") == 0) {
+        return generate_benchmark(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [probe input.i32 output.f32]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [generate | probe input.i32 output.f32"
+#if GPT_FFN_LAYOUT_EXPERIMENT
+                " | weights | staging | {row_flash,packed_flash,row_sram,packed_sram,row_sram_attn} input.i32 output.f32"
+#endif
+                "]\n", argv[0]);
         return EXIT_FAILURE;
     }
     return profile(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -196,11 +317,22 @@ int main(int argc, char** argv) {
 int main(void) {
     stdio_init_all();
     pico_memory_init();
+    gpt_multicore_init();
     Arena arena;
     arena_init(&arena, arena_memory, sizeof(arena_memory), 8);
     while (!stdio_usb_connected()) sleep_ms(10);
-    printf("PicoGPT v2: flash/XIP weights, 4 heads, 128 tokens; enter /profile to repeat.\n");
+    printf("PicoGPT v2: flash/XIP model with optional SRAM weight staging, 4 heads, 128 tokens; /profile repeats, /generate benchmarks 100 new tokens.\n");
+    printf("Configuration: matmul_unroll4=%d attention_unroll4=%d multicore=%d fused_gelu=%d profile=%d clock_hz=%" PRIu32 "\n",
+           GPT_MATMUL_UNROLL4, GPT_ATTENTION_UNROLL4, GPT_MULTICORE,
+           GPT_FFN_FUSE_GELU, GPT_PROFILE_ENABLED, clock_get_hz(clk_sys));
+    printf("Weight staging: ffn=%d attention=%d experiment=%d\n",
+           GPT_FFN_STAGE_WEIGHTS, GPT_ATTENTION_STAGE_WEIGHTS, GPT_FFN_LAYOUT_EXPERIMENT);
+#if GPT_FFN_LAYOUT_EXPERIMENT
+    printf("Weight layout experiment: /weights runs four FFN layouts; /staging compares flash, FFN SRAM and FFN+attention SRAM; buffer=%zu bytes at %p\n",
+           sizeof(gpt_weight_staging), (void*)gpt_weight_staging);
+#else
     profile(&arena);
+#endif
     pico_memory_report("v2 profile");
     char command[16];
     size_t used = 0;
@@ -210,7 +342,24 @@ int main(void) {
         if (ch == '\n' || ch == '\r') {
             command[used] = '\0';
             if (strcmp(command, "/profile") == 0) profile(&arena);
-            else if (used) printf("ERROR: supported command is /profile\n");
+#if GPT_FFN_LAYOUT_EXPERIMENT
+            else if (strcmp(command, "/weights") == 0) {
+                weight_experiment(&arena);
+                pico_memory_report("weight experiment");
+            }
+            else if (strcmp(command, "/staging") == 0) {
+                staging_experiment(&arena);
+                pico_memory_report("staging experiment");
+            }
+#endif
+            else if (strcmp(command, "/generate") == 0) {
+                generate_benchmark(&arena);
+                pico_memory_report("v2 generation");
+            } else if (used) printf("ERROR: supported commands are /profile and /generate"
+#if GPT_FFN_LAYOUT_EXPERIMENT
+                                    ", /weights and /staging"
+#endif
+                                    "\n");
             used = 0;
         } else if (used + 1 < sizeof(command)) {
             command[used++] = (char)ch;
