@@ -459,7 +459,10 @@ int main(void) {
     printf("DMA staging: enabled=%d experiment=%d buffers=%d\n",
            GPT_WEIGHT_DMA, GPT_WEIGHT_DMA_EXPERIMENT, GPT_WEIGHT_DMA ? 2 : 1);
     printf("Math LUT: enabled=%d experiment=%d table_bytes=%u\n",
-           GPT_MATH_LUT, GPT_MATH_LUT_EXPERIMENT, GPT_MATH_LUT ? 6152u : 0u);
+           GPT_MATH_LUT, GPT_MATH_LUT_EXPERIMENT, GPT_MATH_LUT_TABLE_BYTES);
+#if GPT_MATH_LUT && !GPT_MATH_LUT_EXPERIMENT
+    printf("Math LUT mode: GELU-only; softmax uses exact expf.\n");
+#endif
 #if GPT_MATH_LUT_EXPERIMENT
     printf("Math LUT experiment: /lut compares exact, GELU-only, exp-only and combined LUT math.\n");
 #elif GPT_WEIGHT_DMA_EXPERIMENT

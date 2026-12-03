@@ -301,8 +301,8 @@ This is not a new matched generation comparison against synchronous copying.
 
 ### 6 KiB GELU and softmax lookup-table experiment
 
-`GPT_MATH_LUT=ON` replaces GELU and attention-softmax exponentials with
-float32 linear interpolation at spacing 1/64. It is an **opt-in numerical
+`GPT_MATH_LUT=ON` now replaces **GELU only** with float32 linear interpolation
+at spacing 1/64; attention softmax retains exact `expf`. It is an **opt-in numerical
 approximation**, not an exact optimization, and defaults OFF. The v2
 entrypoint copies precomputed flash tables into SRAM once, before launching
 the worker; there is no initialization cost during timed inference.
@@ -325,7 +325,10 @@ build flags in a distinct directory, such as
 Startup waits for `/lut`, which checks/profiles exact math, GELU-only LUT,
 exp-only LUT, then both. All modes reserve both tables. The last mode
 remains active for `/profile` and `/generate` until reset.
-Non-experimental `GPT_MATH_LUT=ON` uses both LUTs.
+Non-experimental `GPT_MATH_LUT=ON` uses only the 513-entry GELU table
+(2,052 bytes of SRAM); the exponential table is reserved for the experiment.
+Use `-DGPT_MATH_LUT=ON -DGPT_MATH_LUT_EXPERIMENT=OFF` with the optimized
+DMA flags in a distinct `PicoGPT/build/v2-pico-gelu-optimized` directory.
 
 ```sh
 python3 PicoGPT/tools/generate_math_lut.py
@@ -390,10 +393,40 @@ remains zero; observed core-0 stack reaches 1,904/4,096 bytes during
 generation, and core-1 peak remains unmeasured. Native boundary/guard tests,
 ASan/UBSan and non-LUT regressions pass.
 
-**The exact-math DMA firmware was restored after this experiment**, with
+**The exact-math DMA firmware was initially restored after this experiment**, with
 a passing 768-logit reference and a fresh full-context profile of
-402.316 ms. LUTs remain available for explicit experimentation, not
-silently enabled in the normal build.
+402.316 ms. GELU-only LUT math was subsequently selected for the optimized
+firmware; softmax remains exact. This accepts the measured approximation
+errors above, not a claim of zero accuracy loss. A second 100-token greedy
+continuation from the coherent prompt "David worked on speech recognition and
+machine learning. His research focused on" matched the exact model at all
+100 positions, but neither continuation test establishes language-quality parity.
+The option still defaults OFF for reproducible exact-reference builds.
+
+The promoted GELU-only image is now flashed on the board:
+
+| Measurement | GELU-only optimized firmware |
+|---|---:|
+| Full-context inference (20 runs) | 385.754 ms |
+| 100-token generation | 38.417 s |
+| Generation throughput | 2.603016 tokens/s |
+| Table payload | 2,052 bytes |
+| Main RAM unclaimed by heap | 20,876 bytes |
+
+All 100 board-generated IDs match the host GELU-only implementation and the
+saved experimental GELU-only continuation. The bundled reference still reports
+maximum logit error 0.001207948 and 451/768 original-tolerance violations.
+The earlier 3.44% gain is a same-binary comparison; this new separately linked
+image must not be used to attribute an isolated GELU speedup against an older
+binary. Raw captures: [profile](results/v2-gelu-optimized-profile-rp2350.txt)
+and [generation](results/v2-gelu-optimized-generation-rp2350.txt).
+
+Binary hashes for `PicoGPT/build/v2-pico-gelu-optimized`:
+
+```text
+ELF SHA256 de0c79d97d04567bec3c2689ab6d90923f3ffa67f5922eb89212b8c9193d63c5
+UF2 SHA256 e7a2f37190a340561e16c78340ca9bfb9eb4d0d63aabf42f2606fa9d4d8bc51b
+```
 
 ### FFN packing and SRAM staging experiment
 

@@ -224,17 +224,20 @@ build/v2_lut_experiment build/v2_profile_lut: v2_main.c gpt_math_lut.c gpt_math_
 	$(CC) $(CFLAGS) $(DMA_FLAGS) -DGPT_MATH_LUT=1 -DGPT_MATH_LUT_EXPERIMENT=$(LUT_EXPERIMENT) \
 	    -o $@ v2_main.c gpt_math_lut.c $(DMA_SOURCES) $(LDFLAGS)
 
-build/math_lut_test: tests/math_lut_test.c gpt_math_lut.c gpt_math_lut_data.h $(HEADERS) $(V2_HEADERS)
+build/math_lut_test: LUT_EXPERIMENT=1
+build/math_lut_gelu_test: LUT_EXPERIMENT=0
+build/math_lut_test build/math_lut_gelu_test: tests/math_lut_test.c gpt_math_lut.c gpt_math_lut_data.h $(HEADERS) $(V2_HEADERS)
 	mkdir -p build
 	$(CC) $(CFLAGS) -std=c11 -ffp-contract=off -DGPT_MODEL_V2=1 \
-	    -DGPT_MATH_LUT=1 -DGPT_MATH_LUT_EXPERIMENT=1 -I. \
+	    -DGPT_MATH_LUT=1 -DGPT_MATH_LUT_EXPERIMENT=$(LUT_EXPERIMENT) -I. \
 	    -o $@ tests/math_lut_test.c gpt_math_lut.c $(LDFLAGS)
 
-test-v2-lut: build/math_lut_test build/v2_lut_experiment build/v2_profile_lut
+test-v2-lut: build/math_lut_test build/math_lut_gelu_test build/v2_lut_experiment build/v2_profile_lut
 	./build/math_lut_test
+	./build/math_lut_gelu_test
 	V2_EXECUTABLE="$(CURDIR)/build/v2_lut_experiment" V2_EXPECTED_PEAK=360448 V2_WEIGHT_MODE=lut_exact \
 	    $(PYTHON) -B -m unittest discover -s tests -p test_v2.py -v
-	V2_LUT_EXECUTABLE="$(CURDIR)/build/v2_lut_experiment" \
+	V2_LUT_EXECUTABLE="$(CURDIR)/build/v2_lut_experiment" V2_GELU_EXECUTABLE="$(CURDIR)/build/v2_profile_lut" \
 	    $(PYTHON) -B -m unittest discover -s tests -p test_lut.py -v
 
 # Create a minimal version (single header file)

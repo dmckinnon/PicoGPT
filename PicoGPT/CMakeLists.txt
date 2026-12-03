@@ -44,7 +44,7 @@ option(GPT_SOFTMAX_UNROLL4 "Unroll causal softmax without changing reduction ord
 option(GPT_ATTENTION_ROW_EXPERIMENT "Compare baseline, causal, parallel and unrolled attention in one binary" OFF)
 option(GPT_WEIGHT_DMA "Use DMA and two SRAM weight buffers with overlapping prefetch" OFF)
 option(GPT_WEIGHT_DMA_EXPERIMENT "Compare CPU copy, blocking DMA and overlapped DMA in one binary" OFF)
-option(GPT_MATH_LUT "Approximate GELU and softmax exponentials with 6152 bytes of SRAM tables" OFF)
+option(GPT_MATH_LUT "Approximate GELU with a 2052-byte SRAM table; keep softmax exact" OFF)
 option(GPT_MATH_LUT_EXPERIMENT "Compare exact, GELU-only, exp-only and combined LUT math" OFF)
 if(GPT_MATH_LUT AND NOT GPT_MODEL_V2)
     message(FATAL_ERROR "Math LUT bring-up requires the v2 model.")
