@@ -1,5 +1,138 @@
 # PicoGPT
 
+TODO:
+- finish V2 writeup
+- clean up code
+- actually make the board
+
+## v2_small: 84k-parameter nanoGPT model on RP2350
+
+The `v2_small` branch adds a separately selectable 512-token BPE model with a
+96-token context, two blocks, four heads, embedding width 48, head width 12
+and FFN width 192. The larger v2 and original character-model assets remain
+unchanged. See the standalone [RP2350 small-model report](results/v2-small-rp2350-report.html)
+for all operation splits, context scaling, repeated timings, memory, validation,
+binary hashes and raw capture links.
+
+Weights come from
+`/home/davemckinnon/nanoGPT/david-forward-84k/tflite/forward.tflite`,
+not from a checkpoint or raw weight export. Its graph uses split Q/K/V,
+folded per-block layer-normalization scales and a last-token slice; extraction
+validates these layouts. The vocabulary and reference assets are retained in
+`PicoGPT/model_v2_small`, with generated C weights in `PicoGPT/gpt_weights_v2_small`.
+The source's 84,720 trained parameters include four per-block scale arrays
+not retained separately in TFLite. Extracted weight constants occupy 338,112 bytes; the runtime's
+explicit identity scales and zero biases bring logical C weight arrays to
+339,840 bytes. These counts exclude the causal mask and other graph constants.
+
+Measured on the Pico 2 at 150 MHz, with the existing dual-core, causal attention,
+unrolled kernels and uncached/unpaced ping-pong DMA optimizations:
+
+| Math | 96-token inference, two-pass mean | 100-token generation | Tokens/s |
+|---|---:|---:|---:|
+| Exact GELU, exact softmax | 182.408 ms | 18.242 s | 5.481793 |
+| GELU LUT, exact softmax | 183.379 ms | 18.286 s | 5.468649 |
+
+These are separately linked images, not a same-binary GELU attribution test.
+The exact small-model image is left on the board because the LUT image does not
+show an overall speed benefit here. The larger model's GELU-LUT configuration
+is unchanged. Both small images produce the same 100 benchmark token IDs as
+TFLite and their native implementations. Exact math passes the unchanged
+`atol=1e-4, rtol=1e-4` corpus tolerance; LUT logit errors remain explicit:
+the bundled board reference has 134/512 violations and maximum error 0.001804113.
+No language-quality parity is claimed.
+
+The smaller optimized arena is 198 KiB and each DMA weight buffer is 36 KiB;
+216 KiB of projection weights are transferred per inference. The exact image's
+fixed main RAM is 287,940 bytes, leaving 236,348 bytes unclaimed by the heap.
+Heap use remains zero. Generation still recomputes a complete rolling window
+per token, without a KV cache.
+
+```sh
+make -C PicoGPT extract-v2-small PYTHON=./gpt_venv/bin/python
+make -C PicoGPT test-v2-small PYTHON=./gpt_venv/bin/python
+
+cmake -S PicoGPT -B PicoGPT/build/v2-small-pico-exact \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DPICO_SDK_PATH="$HOME/.pico-sdk/sdk/2.3.1" \
+  -DPICO_TOOLCHAIN_PATH="$HOME/.pico-sdk/toolchain/15_2_Rel1" \
+  -DGPT_MODEL_V2=ON -DGPT_MODEL_V2_SMALL=ON -DGPT_PROFILE_ENABLED=ON \
+  -DGPT_MATMUL_UNROLL4=ON -DGPT_ATTENTION_UNROLL4=ON \
+  -DGPT_MULTICORE=ON -DGPT_FFN_FUSE_GELU=OFF \
+  -DGPT_FFN_STAGE_WEIGHTS=ON -DGPT_ATTENTION_STAGE_WEIGHTS=ON \
+  -DGPT_ATTENTION_ROW_OPTIMIZED=ON -DGPT_SOFTMAX_UNROLL4=ON \
+  -DGPT_WEIGHT_DMA=ON -DGPT_WEIGHT_DMA_EXPERIMENT=OFF \
+  -DGPT_FFN_LAYOUT_EXPERIMENT=OFF -DGPT_ATTENTION_ROW_EXPERIMENT=OFF \
+  -DGPT_MATH_LUT=OFF -DGPT_MATH_LUT_EXPERIMENT=OFF
+cmake --build PicoGPT/build/v2-small-pico-exact -j2
+```
+
+For GELU-LUT math, use a distinct build directory and set `GPT_MATH_LUT=ON`.
+The small-model flag defaults OFF and requires `GPT_MODEL_V2=ON`.
+USB `/profile` and `/generate` work as before. Native
+`PicoGPT/build/v2_small_exact probe input.i32 output.f32` accepts 1–96 unpadded
+little-endian int32 IDs and returns 512 float32 logits. Positions start at zero;
+short prefixes are checked against TFLite's causal hidden states, not padded
+last-position logits.
+
+### Small-model persistent SRAM weights
+
+The default-OFF `GPT_WEIGHT_RESIDENT_EXPERIMENT` tests the proposed one-time
+weight load without changing the model or math. The
+[resident-weight report](results/v2-small-resident-weights-report.html) contains
+same-binary measurements, every operation split, context scaling and captures.
+The experiment is now flashed, with all-projection residency selected.
+
+All eight projection matrices fit in an additional 216 KiB of SRAM:
+144 KiB for FFN up/down, 54 KiB for QKV and 18 KiB for attention output.
+They are loaded once via uncached DMA, verified byte-for-byte, and reused
+across inference calls. Boot DMA plus verification takes 23.901 ms.
+Token/output embeddings, positional embeddings and normalization parameters
+remain in flash; activation movement is unchanged.
+
+| Same-binary mode | 96-token inference, three-pass mean | Latency reduction | Weight traffic/inference |
+|---|---:|---:|---:|
+| Streamed ping-pong DMA | 188.481 ms | baseline | 216 KiB / 8 transfers |
+| FFN permanently resident | 182.217 ms | 3.32% | 72 KiB / 4 transfers |
+| All projections permanently resident | 177.195 ms | 5.99% | 0 / 0 transfers |
+
+Actual generation improves from 5.345238 to 5.647789 tokens/s in this binary;
+all 100 board-generated IDs match TFLite in every mode. At a one-token
+context, all-resident inference is about 56% lower latency. Full-context
+projection matmuls themselves barely improve: they already consumed SRAM
+weights. Most measured gains occur in operations that previously overlapped
+DMA, including embeddings, attention residuals and activation-copy/packing
+overhead. Hardware-resource contention is plausible but not isolated.
+
+Two ascending sweeps and one reverse sweep each average 20 warmed-up
+inferences per context. The experiment retains both 36 KiB streaming
+buffers and reserves the entire 216 KiB resident set in **all** modes for
+controlled placement. Fixed main RAM is 509,240 bytes, with 15,048 bytes
+unclaimed and zero heap. A dedicated all-resident-only image could remove
+those unused streaming buffers, but that layout has not been measured.
+The historical separately linked 182.4 ms baseline must not be mixed with
+this experiment's 188.5 ms control to attribute a speedup.
+
+Configure the exact small-model flags above in a distinct
+`PicoGPT/build/v2-small-pico-resident-experiment` directory and add
+`-DGPT_WEIGHT_RESIDENT_EXPERIMENT=ON`. Other experiments and LUTs must be OFF.
+
+```sh
+make -C PicoGPT test-v2-resident PYTHON=./gpt_venv/bin/python
+PicoGPT/build/v2_small_resident resident
+PicoGPT/build/v2_small_resident resident_all input.i32 output.f32
+PicoGPT/build/v2_small_resident generate resident_all
+```
+
+USB `/resident` profiles streamed, FFN-resident and all-resident modes,
+leaving all-resident active. `/res_dma`, `/res_ffn` and `/res_all` select a
+mode for subsequent `/profile` and `/generate` calls. Switching modes does
+not reload weights; switching during inference is rejected. Reset reloads
+the resident set but resets the active mode to streamed DMA until selected.
+Native delayed-completion tests verify actual transfer counts/bytes, stable
+SRAM views, ordered acquire/release and abort/restart; all mode logits match
+the original exact small-model runtime, and ASan/UBSan checks pass.
+
 ## v2_model profiling baseline
 
 The `v2_model` branch adds the nanoGPT forward model with 768 byte-level BPE
@@ -405,6 +538,9 @@ The option still defaults OFF for reproducible exact-reference builds.
 
 The promoted GELU-only image is now flashed on the board:
 
+See the standalone [GELU-only deployment report](results/v2-gelu-lut-report.html)
+for controlled comparisons, all operation splits, memory use and accuracy caveats.
+
 | Measurement | GELU-only optimized firmware |
 |---|---:|
 | Full-context inference (20 runs) | 385.754 ms |
@@ -624,6 +760,70 @@ By "worked" here I mean:
 
 This is a good start! Maybe I want to return to this step for a better model, but this easily fits within the flash we have - 4Mb, the matrices for individual steps fit within the RAM budget, and the results look good. So before I stress too much over getting the perfect model, let's attempt implementation. 
 
+
+### V2 model
+Given what I'd achieved with a 100Kb model, I naturally wanted to see how big this could go. But what parameters to increase? I could increase number of heads, context length, number of layers ... and all would increase model size, but not necessarily improve the model. 
+
+To start, I decided to change the tokeniser. Previously this used a character-based tokeniser, leading to a vocabulary of about 47 tokens. This does not have much predictive power. I switched to a [BPE tokenizer](TODO link), and therefore must permit a larger vocabulary. Coupled with a larger training data set (~2700 words, although about 1300 words of unique content and a lot of varied repetition to get the point across), I set up a parameter sweep across vocab size, context size, attention heads, and number of layers. \
+The resulting best model was:
+- 2 layers
+- 4 attention heads
+- context size 128
+- vocab size 768
+
+This new model was 600Kb, compared to the previous model at 107Kb. Recall that the RP2350 has 520Kb SRAM, so now we cannot keep the entire model in SRAM. Some new tricks need to be played. As an aside, I actually was aiming for a model about 1Mb in size, but this felt like a good enough start for "a much larger model" and given the results later, I think I landed in a good spot.
+
+While I was sweeping for a new largest model, I also kept a "medium" model, at ~300Kb:
+- 2 layers
+- 4 heads
+- context size 96
+- vocab size 512
+
+
+
+#### Performance and optimisation
+Initially, using all the optimisations from V1, I got a runtime of 1.7 seconds per context (recall that this model uses a context-length sliding window, so for each new token the entire context window must be processed). This is ... slow, to produce a new token. I ran the unoptimised code and got 5 seconds per context window, so 1.7 is considerably better, but we're still measuring in seconds per token not tokens per second. Hmm. This needs improvement.
+
+Is there any improvement I can eke out, from just model construction? I'd really like to avoid assembly-level optimisations; while I personally find that sort of puzzle fun, the aim here is improvement through ISA-agnostic changes, changes that are less about "ah this instruction set has these two instructions that work together and we can exploit that". Maybe assembly-level improvements will be a future task, but it needs either a lot of research from me, or ... just throwing a coding agent at it, and the latter feels disingenuous. This way I'm exercising the skills I use during my job. 
+
+
+The main idea I had for a larger model was one core prefetching weights while the other processed said weights. Experiments showed that dual-core processing was still far faster, and one core fetching weights while the other waited idling did not take that long. \
+For example, without prefetch, the FFN up-projection matrix multiplication took ~600ms. One main reason for this was the matrix layout in memory meant that when iterating by row for the $B$ matrix in $C = A \times B$, where rows are 1024 bytes long, the flash cache would have a cache miss _every row_. By bulk-prefetching the entire weights matrix linearly, cache misses were significantly reduced during fetch, and then computation had none. This reduced FFN up-project to ~85ms alone, plus the 13ms cost of the fetch itself. 85 + 13 is still a lot less than 600, last I checked. \
+Running the whole model with this improvement, I'm now looking at 560ms per context length (so 128 tokens, required to produce one new token). That's a huge improvement! Certainly it speaks to how many cache misses there must have been and how expensive they are.
+TODO graphics?
+Here's a per-op breakdown of the timing improvements:
+<image>
+
+Can we extend this prefetch idea further and get under half a second? There actually was considerable SRAM budget remaining, so I could create two buffers 64KiB each, and then make use of the DMA engine. DMA, or Direct Memory Access, is designed for bulk memory movement independent of the CPU. So the CPU sets up the engine, giving a source, a length, and a destination (usually flash to SRAM, or vice versa), and then the DMA engine happily chugs away in the background, moving larger chunks at a time, while the CPU processes other things from SRAM. This can have some contention, if CPU needs to access flash while DMA is running, but does not usually cause much interruption. \
+The advantage in my case is that we can prefetch one set of weights, say, attention weights, into buffer A, and then while the CPU does the attention matmuls and softmax, operating on buffer A, the DMA engine can move FFN weights into buffer B, hiding that copy time. Then, as the CPU does FFN from buffer B, the next layer's attention weights are DMA'd into buffer A ... and so on. \
+Timing improvement for this
+
+The attention thingie
+I need to understand this
+
+
+The final idea I had that gave a tangible improvement (many did not) was to use a Look-Up Table (LUT) for the [GELU function](). As a reminder, in code the GELU function is 
+```
+static inline float gelu_activation(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+}
+```
+where [erff]() is a C++ function from cmath(?). We can analyse the range of values expected as input to this (0-1, usually), and precompute erff for, say, 10 000 values between this max and min, or whatever precision we want. In fact, given the GELU function has no branches, we can precompute the entire GELU function for all such x. Then store this in a table, indexed by x (rounding to the nearest input value, as x may lie between some, depending on precision). \
+Now, instead of doing a whole lot of float math each time, which cost 18ms (not terrible, not great), we can just do a lookup. This is expensive in memory, but SRAM is something we still have to spare. After the double buffers of previous optimisations, I had about 21Kb left, and the initial LUT cost 6Kb. Do we need bigger for more precision? We'll see. 
+
+The speedup this gave was about <actual time>, reducing runtime to ~400ms. I'm rather disappointed in this, I thought it would be more. I guess we still have to walk the entire tensor and apply the function to each value, and to improve precision I'm interpolating between LUT values. It's still an improvement though. \
+What about accuracy?\
+To measure this, I had it generate two prompt-continuations, one with the LUT, one with original GELU, and made sure I didn't know which was which. They ... looked about the same, and my guess for which was which was incorrect, so I call this sufficiently accurate for my purposes. 
+
+I'm really happy with this! I've gone from 1.7s per new token to ~400ms per new token. ~2.5 tokens per second isn't great, but given that I'm pushing this hardware to the limit, I'm pleased. And this is without even overclocking it - with overclock and some assembly-level tricks, we could get even more performance!\
+All of this with a 600Kb model. How did the 300Kb model perform?
+
+#### V2.1 model performance
+<perforamnce table>\
+So about double performance. That's to be expected; it's half the size. I did do some extra tricks here, since we have more SRAM, but they're not new tricks. I just stored more of the weights in the SRAM from the get-go. This got down to ~180ms at best. \
+Again, overclocking and assembly tricks could get us further, but the point of all this was model and kernel level tricks.
+
+Furthermore, given that the 600Kb model did not perform any better in terms of accuracy of response, the 300Kb model with about 5.5 tokens per second is clearly the win here. Far more accurate than the character-tokeniser-based model, and better runtime than the 600Kb model. We could possibly go smaller still with this tokeniser and get to a usable tokens/second, which I've personally found to be about 15. 
 
 
 ## Porting from tflite to C++
