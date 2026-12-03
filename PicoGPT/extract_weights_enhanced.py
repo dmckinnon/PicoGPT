@@ -37,9 +37,11 @@ def analyze_and_extract_weights(model):
     graph = model.subgraphs[0]
     require(len(graph.inputs) == len(graph.outputs) == 1, "expected one input/output")
     input_shape = graph.tensors[graph.inputs[0]].shape.tolist()
-    require(input_shape in ([1, 31], [1, 128]), "input shape")
-    v2 = input_shape == [1, 128]
-    length, dim, vocab, heads = (128, 64, 768, 4) if v2 else (31, 32, 47, 1)
+    require(input_shape in ([1, 31], [1, 96], [1, 128]), "input shape")
+    small = input_shape == [1, 96]
+    v2 = input_shape != [1, 31]
+    length, dim, vocab, heads = ((96, 48, 512, 4) if small else
+                                (128, 64, 768, 4) if v2 else (31, 32, 47, 1))
     require(graph.tensors[graph.inputs[0]].type == schema.TensorType.INT32, "input dtype")
     producers = {int(out): op for op in graph.operators for out in op.outputs}
     weights = {}
@@ -79,6 +81,35 @@ def analyze_and_extract_weights(model):
         return op.inputs[0]
 
     def normalization(output, prefix):
+        if small:
+            normalized = output
+            if prefix == "final_ln":
+                gamma = producer(output, "MUL")
+                save(f"{prefix}_gamma", gamma.inputs[1], (dim,))
+                normalized = gamma.inputs[0]
+            else:
+                weights[f"{prefix}_gamma"] = (-1, {"name": "scale folded into projection"},
+                                              np.ones(dim, dtype=np.float32))
+            weights[f"{prefix}_beta"] = (-1, {"name": "absent bias"},
+                                         np.zeros(dim, dtype=np.float32))
+            scaled = producer(normalized, "MUL")
+            centered = producer(scaled.inputs[0], "SUB")
+            x, mean_index = centered.inputs
+            mean = producer(mean_index, "MEAN")
+            require(mean.inputs[0] == x, f"{prefix}: normalization mean")
+            inv_std = producer(scaled.inputs[1], "RSQRT")
+            variance_eps = producer(inv_std.inputs[0], "ADD")
+            variance = producer(variance_eps.inputs[0], "MEAN")
+            difference = producer(variance.inputs[0], "SQUARED_DIFFERENCE")
+            require(difference.inputs.tolist() == [x, mean_index],
+                    f"{prefix}: normalization variance")
+            for reduction in (mean, variance):
+                require(reduction.builtinOptions.keepDims, f"{prefix}: reduction dimensions")
+                require(constant(reduction.inputs[1], (), schema.TensorType.INT32).item() == -1,
+                        f"{prefix}: reduction axis")
+            require(constant(variance_eps.inputs[1], ()).item() == np.float32(1e-5),
+                    f"{prefix}: epsilon")
+            return x
         add = producer(output, "ADD")
         scaled = producer(add.inputs[0], "MUL")
         offset = producer(add.inputs[1], "SUB")
@@ -171,18 +202,30 @@ def analyze_and_extract_weights(model):
                             -np.finfo(np.float32).max, 0)
         require(np.array_equal(mask, expected), "causal mask")
         scaled = producer(masked.inputs[0], "MUL")
-        require(constant(scaled.inputs[1], (1,)).item() == np.float32((dim // heads) ** -0.5),
+        require(constant(scaled.inputs[1], () if small else (1,)).item() == np.float32((dim // heads) ** -0.5),
                 "attention scaling")
         scores = producer(scaled.inputs[0], "BATCH_MATMUL")
-        for op in (context, scores):
-            require(not op.builtinOptions.adjX and not op.builtinOptions.adjY,
-                    "attention matrix transpose")
+        require(not context.builtinOptions.adjX and not context.builtinOptions.adjY,
+                "context matrix transpose")
+        require(not scores.builtinOptions.adjX and scores.builtinOptions.adjY == small,
+                "score matrix transpose")
         parts = (scores.inputs[0], scores.inputs[1], context.inputs[1])
         qkv = None
         for part, index in enumerate(parts):
-            axes = [0, 2, 3, 1] if part == 1 else [0, 2, 1, 3]
-            sliced = producer(reshape_input(transpose_input(index, axes),
-                                           (1, length, heads, dim // heads)), "STRIDED_SLICE")
+            axes = [0, 2, 3, 1] if part == 1 and not small else [0, 2, 1, 3]
+            projected = reshape_input(transpose_input(index, axes),
+                                      (1, length, heads, dim // heads))
+            if small:
+                split = producer(projected, "SPLIT")
+                require(split.builtinOptions.numSplits == 3 and
+                        split.outputs[part] == projected, "Q/K/V split order")
+                require(constant(split.inputs[0], (), schema.TensorType.INT32).item() == -1,
+                        "Q/K/V split axis")
+                if qkv is None:
+                    qkv = split.inputs[1]
+                require(split.inputs[1] == qkv, "Q/K/V must share a projection")
+                continue
+            sliced = producer(projected, "STRIDED_SLICE")
             if qkv is None:
                 qkv = sliced.inputs[0]
             require(sliced.inputs[0] == qkv, "Q/K/V must share a projection")
@@ -200,16 +243,30 @@ def analyze_and_extract_weights(model):
         return qkv
 
     output = graph.outputs[0]
-    if v2:
+    if v2 and not small:
         output = reshape_input(output, (1, vocab))
     head = producer(output, "FULLY_CONNECTED")
     last_hidden = linear(output, "token_embedding", (vocab, dim), "unchanged")
-    gather = producer(last_hidden, "GATHER")
-    require(gather.builtinOptions.axis == 1 and gather.builtinOptions.batchDims == 0,
-            "last-token gather axis")
-    require(constant(gather.inputs[1], (1,), schema.TensorType.INT32).item() in (-1, length - 1),
-            "last-token gather index")
-    current = normalization(gather.inputs[0], "final_ln")
+    if small:
+        last = producer(last_hidden, "STRIDED_SLICE")
+        require(constant(last.inputs[1], (3,), schema.TensorType.INT32).tolist() == [0, -1, 0],
+                "last-token slice start")
+        require(constant(last.inputs[2], (3,), schema.TensorType.INT32).tolist() == [0, 0, 0],
+                "last-token slice end")
+        require(constant(last.inputs[3], (3,), schema.TensorType.INT32).tolist() == [1, 1, 1],
+                "last-token slice stride")
+        opts = last.builtinOptions
+        require(opts.beginMask == opts.endMask == 5 and opts.shrinkAxisMask == 2 and
+                not opts.ellipsisMask and not opts.newAxisMask and not opts.offset,
+                "last-token slice masks")
+        current = normalization(last.inputs[0], "final_ln")
+    else:
+        gather = producer(last_hidden, "GATHER")
+        require(gather.builtinOptions.axis == 1 and gather.builtinOptions.batchDims == 0,
+                "last-token gather axis")
+        require(constant(gather.inputs[1], (1,), schema.TensorType.INT32).item() in (-1, length - 1),
+                "last-token gather index")
+        current = normalization(gather.inputs[0], "final_ln")
 
     for layer in (2, 1):
         prefix = f"layer{layer}"
@@ -228,7 +285,10 @@ def analyze_and_extract_weights(model):
         require(current == attention_residual.inputs[0], f"{prefix}: attention residual")
 
     embeddings = producer(current, "ADD")
-    save("position_embedding", embeddings.inputs[1], (length, dim))
+    save("position_embedding", embeddings.inputs[1], (1, length, dim) if small else (length, dim))
+    if small:
+        index, metadata, data = weights["position_embedding"]
+        weights["position_embedding"] = (index, metadata, data.reshape(length, dim))
     lookup = producer(embeddings.inputs[0], "GATHER")
     require(lookup.inputs.tolist() == [head.inputs[1], graph.inputs[0]],
             "token embeddings must be tied to the output projection")
@@ -239,7 +299,7 @@ def analyze_and_extract_weights(model):
 def generate_c_header(weight_tensors, output_dir="./"):
     """Generate C header files for the extracted weights."""
 
-    if weight_tensors["token_embedding"][2].shape == (768, 64):
+    if weight_tensors["token_embedding"][2].shape in ((768, 64), (512, 48)):
         generate_v2_headers(weight_tensors, output_dir)
         return
     
@@ -282,16 +342,19 @@ def generate_v2_headers(weights, output_dir):
             values.append("    " + ("{" + text + "}" if data.ndim == 2 else text))
         return f"static const float {name}{shape} = {{\n" + ",\n".join(values) + "\n};\n"
 
-    config = """#define VOCAB_SIZE 768
-#define MAX_SEQ_LEN 128
-#define EMBED_DIM 64
-#define FFN_DIM 256
+    vocab, dim = weights["token_embedding"][2].shape
+    length = weights["position_embedding"][2].shape[0]
+    head_dim = dim // 4
+    config = f"""#define VOCAB_SIZE {vocab}
+#define MAX_SEQ_LEN {length}
+#define EMBED_DIM {dim}
+#define FFN_DIM {4 * dim}
 #define NUM_LAYERS 2
 #define NUM_HEADS 4
-#define HEAD_DIM 16
+#define HEAD_DIM {head_dim}
 #define LAYER_NORM_EPS 1e-5f
-#define SQRT_HEAD_DIM 4.0f
-#define INV_SQRT_HEAD_DIM 0.25f
+#define SQRT_HEAD_DIM {head_dim ** .5:.9e}f
+#define INV_SQRT_HEAD_DIM {head_dim ** -.5:.9e}f
 """
     constants = "#include <math.h>\n" + config
     constants += array("final_ln_gamma") + array("final_ln_beta")

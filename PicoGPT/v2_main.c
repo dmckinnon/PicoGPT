@@ -8,7 +8,11 @@
 #include <time.h>
 
 #include "gpt_model.h"
+#if GPT_MODEL_V2_SMALL
+#include "model_v2_small/reference.h"
+#else
 #include "model_v2/reference.h"
+#endif
 
 #if !GPT_MODEL_V2
 #error "v2_main requires GPT_MODEL_V2=1"
@@ -23,13 +27,40 @@
 #include "hardware/clocks.h"
 #endif
 
+#if GPT_MODEL_V2_SMALL
 #if GPT_ATTENTION_UNROLL4
+#define ARENA_SIZE (198 * 1024)
+#else
+#define ARENA_SIZE (180 * 1024)
+#endif
+#elif GPT_ATTENTION_UNROLL4
 #define ARENA_SIZE (352 * 1024)
 #else
 #define ARENA_SIZE (320 * 1024)
 #endif
 #define PROFILE_RUNS 20
 static _Alignas(8) uint8_t arena_memory[ARENA_SIZE];
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+static const char* const resident_modes[GPT_RESIDENT_MODE_COUNT] = {
+    "resident_dma", "resident_ffn", "resident_all"
+};
+static uint64_t resident_startup_us;
+static size_t resident_startup_bytes;
+
+static void resident_init(void) {
+    uint64_t start = gpt_profile_now();
+    resident_startup_bytes = gpt_weight_resident_init(
+        gpt_projection_weights, sizeof(gpt_projection_weights) / sizeof(*gpt_projection_weights));
+    resident_startup_us = gpt_profile_now() - start;
+}
+
+static void resident_select(unsigned mode) {
+    gpt_weight_resident_set_mode(mode);
+    size_t bytes = gpt_weight_resident_bytes(mode);
+    printf("\nResident mode: %s resident_bytes=%zu copy_bytes_per_inference=%zu\n",
+           resident_modes[mode], bytes, gpt_weight_resident_bytes(GPT_RESIDENT_ALL) - bytes);
+}
+#endif
 #if GPT_MATH_LUT_EXPERIMENT
 static const char* const lut_modes[GPT_LUT_MODE_COUNT] = {
     "lut_exact", "lut_gelu", "lut_exp", "lut_both"
@@ -134,15 +165,15 @@ static bool check_reference(Arena* arena) {
     if (gpt_math_lut_mode != GPT_LUT_EXACT)
 #endif
     {
-        printf("LUT accuracy: original_tolerance=%s max_error=%.9g rms_error=%.9g violations=%zu/768 top_token=%zu\n",
+        printf("LUT accuracy: original_tolerance=%s max_error=%.9g rms_error=%.9g violations=%zu/%d top_token=%zu\n",
                passed ? "PASS" : "FAIL", (double)maximum, sqrt(squared_error / VOCAB_SIZE),
-               violations, top);
+               violations, VOCAB_SIZE, top);
         /* Approximation experiments measure error; they do not claim exact-reference parity. */
         return true;
     }
 #endif
-    printf("Reference %s: 768 logits, max error %.9g, top token %zu, arena peak %zu/%zu bytes\n",
-           passed ? "PASS" : "FAIL", (double)maximum, top, arena->peak, arena->size);
+    printf("Reference %s: %d logits, max error %.9g, top token %zu, arena peak %zu/%zu bytes\n",
+           passed ? "PASS" : "FAIL", VOCAB_SIZE, (double)maximum, top, arena->peak, arena->size);
     return passed;
 }
 
@@ -205,6 +236,17 @@ static bool profile(Arena* arena) {
     return false;
 #endif
 }
+
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+static bool resident_experiment(Arena* arena) {
+    for (unsigned mode = 0; mode < GPT_RESIDENT_MODE_COUNT; mode++) {
+        resident_select(mode);
+        if (!profile(arena)) return false;
+    }
+    printf("Resident experiment complete.\n");
+    return true;
+}
+#endif
 
 #if GPT_FFN_LAYOUT_EXPERIMENT
 static bool weight_experiment(Arena* arena) {
@@ -351,9 +393,26 @@ static bool probe(Arena* arena, const char* input_path, const char* output_path)
 
 int main(int argc, char** argv) {
     gpt_math_lut_init();
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+    resident_init();
+#endif
     gpt_multicore_init();
     Arena arena;
     arena_init(&arena, arena_memory, sizeof(arena_memory), 8);
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+    if (argc == 2 && strcmp(argv[1], "resident") == 0) {
+        return resident_experiment(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    for (unsigned mode = 0; mode < GPT_RESIDENT_MODE_COUNT; mode++) {
+        if ((argc == 4 && strcmp(argv[1], resident_modes[mode]) == 0) ||
+            (argc == 3 && strcmp(argv[1], "generate") == 0 &&
+             strcmp(argv[2], resident_modes[mode]) == 0)) {
+            resident_select(mode);
+            return (argc == 4 ? probe(&arena, argv[2], argv[3]) : generate_benchmark(&arena))
+                   ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+    }
+#endif
 #if GPT_MATH_LUT_EXPERIMENT
     if (argc == 2 && strcmp(argv[1], "lut") == 0) {
         return lut_experiment(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -422,6 +481,9 @@ int main(int argc, char** argv) {
     }
     if (argc != 1) {
         fprintf(stderr, "Usage: %s [generate | probe input.i32 output.f32"
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+                " | resident | resident_{dma,ffn,all} input.i32 output.f32 | generate resident_{dma,ffn,all}"
+#endif
 #if GPT_FFN_LAYOUT_EXPERIMENT
                 " | weights | staging | {row_flash,packed_flash,row_sram,packed_sram,row_sram_attn} input.i32 output.f32"
 #endif
@@ -444,11 +506,15 @@ int main(void) {
     stdio_init_all();
     pico_memory_init();
     gpt_math_lut_init();
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+    resident_init();
+#endif
     gpt_multicore_init();
     Arena arena;
     arena_init(&arena, arena_memory, sizeof(arena_memory), 8);
     while (!stdio_usb_connected()) sleep_ms(10);
-    printf("PicoGPT v2: flash/XIP model with optional SRAM weight staging, 4 heads, 128 tokens; /profile repeats, /generate benchmarks 100 new tokens.\n");
+    printf("PicoGPT v2%s: flash/XIP model with optional SRAM weight staging, %d heads, %d tokens; /profile repeats, /generate benchmarks 100 new tokens.\n",
+           GPT_MODEL_V2_SMALL ? " small" : "", NUM_HEADS, MAX_SEQ_LEN);
     printf("Configuration: matmul_unroll4=%d attention_unroll4=%d multicore=%d fused_gelu=%d profile=%d clock_hz=%" PRIu32 "\n",
            GPT_MATMUL_UNROLL4, GPT_ATTENTION_UNROLL4, GPT_MULTICORE,
            GPT_FFN_FUSE_GELU, GPT_PROFILE_ENABLED, clock_get_hz(clk_sys));
@@ -463,7 +529,11 @@ int main(void) {
 #if GPT_MATH_LUT && !GPT_MATH_LUT_EXPERIMENT
     printf("Math LUT mode: GELU-only; softmax uses exact expf.\n");
 #endif
-#if GPT_MATH_LUT_EXPERIMENT
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+    printf("Resident startup: copied_bytes=%zu dma_and_verification_us=%" PRIu64 " buffers_retained=2\n",
+           resident_startup_bytes, resident_startup_us);
+    printf("Resident weight experiment: /resident compares streamed DMA, FFN resident and all projections resident; /res_dma, /res_ffn, /res_all select a mode.\n");
+#elif GPT_MATH_LUT_EXPERIMENT
     printf("Math LUT experiment: /lut compares exact, GELU-only, exp-only and combined LUT math.\n");
 #elif GPT_WEIGHT_DMA_EXPERIMENT
     printf("DMA staging experiment: /dma compares CPU copy, blocking DMA, cached, uncached and paced ping-pong DMA.\n");
@@ -484,6 +554,15 @@ int main(void) {
         if (ch == '\n' || ch == '\r') {
             command[used] = '\0';
             if (strcmp(command, "/profile") == 0) profile(&arena);
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+            else if (strcmp(command, "/resident") == 0) {
+                resident_experiment(&arena);
+                pico_memory_report("resident experiment");
+            }
+            else if (strcmp(command, "/res_dma") == 0) resident_select(GPT_RESIDENT_DMA);
+            else if (strcmp(command, "/res_ffn") == 0) resident_select(GPT_RESIDENT_FFN);
+            else if (strcmp(command, "/res_all") == 0) resident_select(GPT_RESIDENT_ALL);
+#endif
 #if GPT_MATH_LUT_EXPERIMENT
             else if (strcmp(command, "/lut") == 0) {
                 lut_experiment(&arena);
@@ -516,6 +595,9 @@ int main(void) {
                 generate_benchmark(&arena);
                 pico_memory_report("v2 generation");
             } else if (used) printf("ERROR: supported commands are /profile and /generate"
+#if GPT_WEIGHT_RESIDENT_EXPERIMENT
+                                    ", /resident, /res_dma, /res_ffn and /res_all"
+#endif
 #if GPT_FFN_LAYOUT_EXPERIMENT
                                     ", /weights and /staging"
 #endif

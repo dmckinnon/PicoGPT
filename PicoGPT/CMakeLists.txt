@@ -32,6 +32,10 @@ endif()
 
 option(GPT_MATMUL_UNROLL4 "Use four-output matmul in model inference" OFF)
 option(GPT_MODEL_V2 "Use the nanoGPT 768/128/64/4 model and profiling entrypoint" ON)
+option(GPT_MODEL_V2_SMALL "Use the smaller nanoGPT 512/96/48/4 model" OFF)
+if(GPT_MODEL_V2_SMALL AND NOT GPT_MODEL_V2)
+    message(FATAL_ERROR "GPT_MODEL_V2_SMALL requires GPT_MODEL_V2.")
+endif()
 option(GPT_FFN_FUSE_GELU "Fuse GELU into the residual FFN up-projection" OFF)
 option(GPT_ATTENTION_UNROLL4 "Unroll attention scores, mask and weighted values by four" OFF)
 option(GPT_PROFILE_ENABLED "Enable inference stage timing and SRAM bus diagnostics" ON)
@@ -44,6 +48,10 @@ option(GPT_SOFTMAX_UNROLL4 "Unroll causal softmax without changing reduction ord
 option(GPT_ATTENTION_ROW_EXPERIMENT "Compare baseline, causal, parallel and unrolled attention in one binary" OFF)
 option(GPT_WEIGHT_DMA "Use DMA and two SRAM weight buffers with overlapping prefetch" OFF)
 option(GPT_WEIGHT_DMA_EXPERIMENT "Compare CPU copy, blocking DMA and overlapped DMA in one binary" OFF)
+option(GPT_WEIGHT_RESIDENT_EXPERIMENT "Compare streamed, resident FFN and resident all-projection small-model weights" OFF)
+if(GPT_WEIGHT_RESIDENT_EXPERIMENT AND (NOT GPT_MODEL_V2_SMALL OR NOT GPT_WEIGHT_DMA OR NOT GPT_PROFILE_ENABLED OR GPT_WEIGHT_DMA_EXPERIMENT OR GPT_MATH_LUT OR GPT_ATTENTION_ROW_EXPERIMENT OR GPT_FFN_LAYOUT_EXPERIMENT))
+    message(FATAL_ERROR "Resident-weight experiment requires small model, DMA, profiling, exact math and no other experiment.")
+endif()
 option(GPT_MATH_LUT "Approximate GELU with a 2052-byte SRAM table; keep softmax exact" OFF)
 option(GPT_MATH_LUT_EXPERIMENT "Compare exact, GELU-only, exp-only and combined LUT math" OFF)
 if(GPT_MATH_LUT AND NOT GPT_MODEL_V2)
@@ -112,6 +120,7 @@ target_compile_definitions(PicoGPT PRIVATE
     GPT_PROFILE_ENABLED=$<BOOL:${GPT_PROFILE_ENABLED}>
     GPT_MULTICORE=$<BOOL:${GPT_MULTICORE}>
     GPT_MODEL_V2=$<BOOL:${GPT_MODEL_V2}>
+    GPT_MODEL_V2_SMALL=$<BOOL:${GPT_MODEL_V2_SMALL}>
     GPT_FFN_LAYOUT_EXPERIMENT=$<BOOL:${GPT_FFN_LAYOUT_EXPERIMENT}>
     GPT_FFN_STAGE_WEIGHTS=$<BOOL:${GPT_FFN_STAGE_WEIGHTS}>
     GPT_ATTENTION_STAGE_WEIGHTS=$<BOOL:${GPT_ATTENTION_STAGE_WEIGHTS}>
@@ -120,6 +129,7 @@ target_compile_definitions(PicoGPT PRIVATE
     GPT_ATTENTION_ROW_EXPERIMENT=$<BOOL:${GPT_ATTENTION_ROW_EXPERIMENT}>
     GPT_WEIGHT_DMA=$<BOOL:${GPT_WEIGHT_DMA}>
     GPT_WEIGHT_DMA_EXPERIMENT=$<BOOL:${GPT_WEIGHT_DMA_EXPERIMENT}>
+    GPT_WEIGHT_RESIDENT_EXPERIMENT=$<BOOL:${GPT_WEIGHT_RESIDENT_EXPERIMENT}>
     GPT_MATH_LUT=$<BOOL:${GPT_MATH_LUT}>
     GPT_MATH_LUT_EXPERIMENT=$<BOOL:${GPT_MATH_LUT_EXPERIMENT}>
 )

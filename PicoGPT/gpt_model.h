@@ -12,6 +12,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if GPT_WEIGHT_DMA
+static const GPTWeightTransfer gpt_projection_weights[] = {
+    {(const float*)layer1_attn_qkv, sizeof(layer1_attn_qkv)},
+    {(const float*)layer1_attn_out, sizeof(layer1_attn_out)},
+    {(const float*)layer1_ffn_up, sizeof(layer1_ffn_up)},
+    {(const float*)layer1_ffn_down, sizeof(layer1_ffn_down)},
+    {(const float*)layer2_attn_qkv, sizeof(layer2_attn_qkv)},
+    {(const float*)layer2_attn_out, sizeof(layer2_attn_out)},
+    {(const float*)layer2_ffn_up, sizeof(layer2_ffn_up)},
+    {(const float*)layer2_ffn_down, sizeof(layer2_ffn_down)}
+};
+#endif
+
 /**
  * GPT Model Configuration
  */
@@ -145,22 +158,13 @@ static inline float* gpt_transformer_forward(
     }
     
 #if GPT_WEIGHT_DMA
-    const GPTWeightTransfer plan[] = {
-        {(const float*)layer1_attn_qkv, sizeof(layer1_attn_qkv)},
-        {(const float*)layer1_attn_out, sizeof(layer1_attn_out)},
-        {(const float*)layer1_ffn_up, sizeof(layer1_ffn_up)},
-        {(const float*)layer1_ffn_down, sizeof(layer1_ffn_down)},
-        {(const float*)layer2_attn_qkv, sizeof(layer2_attn_qkv)},
-        {(const float*)layer2_attn_out, sizeof(layer2_attn_out)},
-        {(const float*)layer2_ffn_up, sizeof(layer2_ffn_up)},
-        {(const float*)layer2_ffn_down, sizeof(layer2_ffn_down)}
-    };
     if (config->num_layers != NUM_LAYERS || config->embed_dim != EMBED_DIM ||
         config->ffn_dim != FFN_DIM) {
         printf("Error: DMA staging requires the compiled model dimensions\n");
         return NULL;
     }
-    gpt_weight_dma_begin(plan, sizeof(plan) / sizeof(*plan));
+    gpt_weight_dma_begin(gpt_projection_weights,
+                         sizeof(gpt_projection_weights) / sizeof(*gpt_projection_weights));
 #endif
     // 1. Embedding lookup (token + position)
     GPT_PROFILE_BEGIN(GPT_STAGE_EMBEDDINGS);

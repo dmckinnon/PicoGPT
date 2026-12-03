@@ -4,6 +4,12 @@
 #ifndef GPT_MODEL_V2
 #define GPT_MODEL_V2 0
 #endif
+#ifndef GPT_MODEL_V2_SMALL
+#define GPT_MODEL_V2_SMALL 0
+#endif
+#if GPT_MODEL_V2_SMALL && !GPT_MODEL_V2
+#error "The small model requires GPT_MODEL_V2"
+#endif
 #ifndef GPT_FFN_LAYOUT_EXPERIMENT
 #define GPT_FFN_LAYOUT_EXPERIMENT 0
 #endif
@@ -28,6 +34,9 @@
 #ifndef GPT_WEIGHT_DMA_EXPERIMENT
 #define GPT_WEIGHT_DMA_EXPERIMENT 0
 #endif
+#ifndef GPT_WEIGHT_RESIDENT_EXPERIMENT
+#define GPT_WEIGHT_RESIDENT_EXPERIMENT 0
+#endif
 #ifndef GPT_MATH_LUT
 #define GPT_MATH_LUT 0
 #endif
@@ -35,7 +44,9 @@
 #define GPT_MATH_LUT_EXPERIMENT 0
 #endif
 
-#if GPT_MODEL_V2
+#if GPT_MODEL_V2_SMALL
+#include "gpt_weights_v2_small/gpt_weights.h"
+#elif GPT_MODEL_V2
 #include "gpt_weights_v2/gpt_weights.h"
 #else
 #include "gpt_weights/gpt_weights.h"

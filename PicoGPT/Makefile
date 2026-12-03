@@ -101,9 +101,13 @@ extract-weights:
 
 V2_SOURCE ?= /home/davemckinnon/nanoGPT/out-tiny-sweep-david-forward
 V2_HEADERS = $(wildcard gpt_weights_v2/*.h) model_v2/reference.h
+V2_SMALL_HEADERS = $(wildcard gpt_weights_v2_small/*.h) model_v2_small/reference.h
 
 extract-v2:
 	$(PYTHON) -B export_v2_assets.py "$(V2_SOURCE)"
+
+extract-v2-small:
+	$(PYTHON) -B export_v2_assets.py /home/davemckinnon/nanoGPT/david-forward-84k --small
 
 build/v2_profile: v2_main.c $(HEADERS) gpt_weights_select.h $(V2_HEADERS)
 	mkdir -p build
@@ -239,6 +243,32 @@ test-v2-lut: build/math_lut_test build/math_lut_gelu_test build/v2_lut_experimen
 	    $(PYTHON) -B -m unittest discover -s tests -p test_v2.py -v
 	V2_LUT_EXECUTABLE="$(CURDIR)/build/v2_lut_experiment" V2_GELU_EXECUTABLE="$(CURDIR)/build/v2_profile_lut" \
 	    $(PYTHON) -B -m unittest discover -s tests -p test_lut.py -v
+
+build/v2_small_exact: SMALL_LUT=0
+build/v2_small_gelu: SMALL_LUT=1
+build/v2_small_exact build/v2_small_gelu: v2_main.c gpt_math_lut.c gpt_math_lut_data.h $(DMA_SOURCES) $(DMA_HEADERS) $(HEADERS) $(V2_SMALL_HEADERS)
+	mkdir -p build
+	$(CC) $(CFLAGS) $(DMA_FLAGS) -DGPT_MODEL_V2_SMALL=1 -DGPT_MATH_LUT=$(SMALL_LUT) \
+	    -o $@ v2_main.c $(if $(filter 1,$(SMALL_LUT)),gpt_math_lut.c) $(DMA_SOURCES) $(LDFLAGS)
+
+test-v2-small: build/v2_small_exact build/v2_small_gelu
+	V2_SMALL_EXACT="$(CURDIR)/build/v2_small_exact" V2_SMALL_GELU="$(CURDIR)/build/v2_small_gelu" \
+	    $(PYTHON) -B -m unittest discover -s tests -p test_v2_small.py -v
+
+build/v2_small_resident: v2_main.c $(DMA_SOURCES) $(DMA_HEADERS) $(HEADERS) $(V2_SMALL_HEADERS)
+	mkdir -p build
+	$(CC) $(CFLAGS) $(DMA_FLAGS) -DGPT_MODEL_V2_SMALL=1 -DGPT_WEIGHT_RESIDENT_EXPERIMENT=1 \
+	    -o $@ v2_main.c $(DMA_SOURCES) $(LDFLAGS)
+
+build/resident_dma_test: tests/dma_test.c $(DMA_SOURCES) $(DMA_HEADERS) $(HEADERS) $(V2_SMALL_HEADERS)
+	mkdir -p build
+	$(CC) $(CFLAGS) $(DMA_FLAGS) -DGPT_MODEL_V2_SMALL=1 -DGPT_WEIGHT_RESIDENT_EXPERIMENT=1 -I. \
+	    -o $@ tests/dma_test.c $(DMA_SOURCES) $(LDFLAGS)
+
+test-v2-resident: build/resident_dma_test build/v2_small_resident build/v2_small_exact
+	./build/resident_dma_test
+	V2_RESIDENT_EXECUTABLE="$(CURDIR)/build/v2_small_resident" V2_SMALL_EXACT="$(CURDIR)/build/v2_small_exact" \
+	    $(PYTHON) -B -m unittest discover -s tests -p test_resident.py -v
 
 # Create a minimal version (single header file)
 single-header: $(HEADERS) $(SOURCE)
