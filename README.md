@@ -112,9 +112,9 @@ The experimental packed constants are not linked into this configuration.
 
 With both options enabled, eight copies transfer 384 KiB per inference across
 the two blocks. Copy time is included in total inference and reported as
-`weight_copy`, outside projection compute timings. Copies remain synchronous:
-core 0 copies while core 1 waits, then both compute. There is no overlapped
-prefetch or DMA. Attention scores and Q/K/V activations already live in SRAM;
+`weight_copy`, outside projection compute timings. By default copies are
+synchronous: core 0 copies while core 1 waits, then both compute. Optional
+DMA overlap is described below. Attention scores and Q/K/V activations already live in SRAM;
 this option changes only the constant projection weights. Embedding/head
 weights remain in flash.
 
@@ -150,6 +150,250 @@ The separately linked, deployed non-experimental build measures **486.19 ms**;
 all board reference checks pass. Both staging options are enabled on the
 flashed board. These are 20-run inference averages at 150 MHz, not newly
 measured generation throughput.
+
+### Causal, row-parallel attention
+
+`GPT_ATTENTION_ROW_OPTIMIZED=ON` avoids computing QK scores that the causal
+mask would discard. At length 128, each head computes 8,256 valid score pairs
+instead of 16,384. Softmax processes only the valid prefix of each row and
+explicitly zeros future probabilities; it retains `expf`, stable maximum
+subtraction, the original summation order and per-element division.
+
+With multicore enabled, both scores and softmax use the persistent worker.
+Rows are independent, but later rows contain more valid keys: the split is
+based on triangular work, not an equal number of rows. Both jobs join before
+the next stage reuses their buffers. Weighted values and projections already
+used both cores and are unchanged. No additional activation buffer is needed.
+
+Before this change, QKV/projection/value matmuls used both cores, but scores
+and softmax used core 0 alone. The new path uses both cores for those two
+previously single-core stages too; it does not fuse them into one long
+per-core attention job. Each head still follows scores, join, softmax, join,
+weighted values, join. At length 128, the score/softmax split assigns 91
+short early rows to core 0 and 37 long late rows to core 1, about 4,186
+versus 4,070 valid entries. Causal-prefix work reduction is a separate gain
+from adding parallelism.
+
+Enable the option in the staged-runtime build command above, using a distinct
+directory such as `PicoGPT/build/v2-pico-attention-optimized`. It requires
+`GPT_ATTENTION_UNROLL4=ON`, which supplies contiguous per-head activations.
+`GPT_SOFTMAX_UNROLL4` optionally unrolls the causal softmax loops by four
+without changing the exponential function or reduction order. Both options
+default OFF so previous baseline builds remain reproducible.
+The optimized host target enables both; use
+`-DGPT_ATTENTION_ROW_OPTIMIZED=ON -DGPT_SOFTMAX_UNROLL4=ON` for the
+corresponding non-experimental firmware.
+
+```sh
+make -C PicoGPT test-v2-attention test-v2-attention-optimized \
+  PYTHON=./gpt_venv/bin/python
+PicoGPT/build/v2_attention_experiment attention
+```
+
+For a same-binary board comparison, enable
+`GPT_ATTENTION_ROW_EXPERIMENT=ON` in a separate staged, multicore build and
+send `/attention`. It profiles the previous full-row path, causal single-core,
+causal dual-core, then causal dual-core with softmax unrolling. Startup waits
+for a command; the final mode remains active until reset. The host executable
+also accepts each printed mode name in place of `probe`. See the
+[attention-row benchmark](results/v2-attention-rows-benchmark.html).
+
+At 128 context tokens, the same-binary comparison measures **517.50 ms**
+before, **460.35 ms** with causal-prefix work, **432.18 ms** with row
+parallelism, and **430.26 ms** with softmax unrolling (16.86% less latency
+overall). Scores plus mask/softmax fall from 129.44 ms to 42.14 ms.
+Unrolling alone contributes about 1.92 ms, or 0.44% of the preceding total.
+Two passes agree within 0.005%. The separately linked, deployed optimized
+firmware measures **416.45 ms**, with the same 352 KiB arena and 64 KiB
+weight buffer. All board references and host parity/sanitizer checks pass.
+Use the matched comparison to isolate gains: the experimental baseline is
+not the older, differently linked 486.19 ms staged-only firmware.
+
+The current model has different weights in its two blocks. Reusing the same
+weights would change the architecture and require appropriate training; it is
+not a drop-in inference optimization. The staged runtime leaves about 85 KiB
+of main RAM unclaimed, enough for one more 64 KiB buffer, not several.
+Eliminating its roughly 18 ms of copies offers much less than eliminating
+unnecessary attention work.
+
+### DMA and ping-pong weight buffers
+
+`GPT_WEIGHT_DMA=ON` adds a second 64 KiB staging buffer and one claimed DMA
+channel. It requires the v2 model, both weight-staging options and separate
+GELU; it cannot be combined with the packed-layout experiment. The default
+remains OFF, preserving the synchronous runtime.
+
+An ordered eight-transfer plan is rebuilt for each inference. A projection
+acquires its completed buffer, then releases it only after both compute cores
+have joined. Releasing a buffer permits loading the weights two projections
+ahead; one DMA channel serializes transfers, and consumers explicitly wait
+before reading pending data. Failed allocations drain outstanding DMA before
+the arena can be reused. No weights persist across inference calls.
+
+```text
+QKV in A          -> prefetch attention-output weights into B
+Attention         -> prefetch FFN-up weights into released A
+Output in B       -> release B, prefetch FFN-down weights there
+FFN-up in A       -> release A, prefetch next block's QKV there
+GELU / down in B   -> next block's QKV can already be ready
+```
+
+The first QKV copy starts before embeddings. This schedule retains the
+352 KiB activation arena and reserves 128 KiB for weights in total. DMA
+and CPU traffic still share SRAM and flash/XIP bandwidth; reducing waits
+does not guarantee an equal reduction in whole-inference time.
+
+For a controlled board comparison, add `-DGPT_WEIGHT_DMA=ON
+-DGPT_WEIGHT_DMA_EXPERIMENT=ON` to the optimized attention build options,
+using a new directory such as `PicoGPT/build/v2-pico-dma-experiment`.
+Startup waits for `/dma`, which compares synchronous CPU copy, blocking
+DMA, cached ping-pong DMA, ping-pong DMA through the RP2350 uncached,
+non-allocating flash alias, and timer-paced uncached DMA. The paced variant
+limits requests to one 32-bit transfer per 64 system clocks (a nominal
+9.375 MB/s at 150 MHz, before bus/flash stalls) and claims one DMA timer.
+Both buffers are reserved in every mode. Non-experimental DMA uses the
+uncached, unpaced ping-pong path; it does not claim a timer.
+The last mode remains active for `/profile` and `/generate` until reset.
+In DMA modes, `weight_copy` measures exposed waits and launch/control
+overhead, **not** the complete transfer duration, which overlaps other
+operations. All reported operation times remain additive wall times.
+
+```sh
+make -C PicoGPT test-v2-dma PYTHON=./gpt_venv/bin/python
+PicoGPT/build/v2_dma_experiment dma
+# Each copy mode also accepts the existing binary probe format:
+PicoGPT/build/v2_dma_experiment copy_dma_pingpong input.i32 output.f32
+```
+
+Native tests emulate a DMA transfer that remains incomplete until explicitly
+waited on; native timings are not DMA performance measurements. Tests cover
+buffer alternation, exact transfer sizes, delayed completion, abort/restart,
+consumer ordering, TFLite logits and 100-token continuations.
+
+See the [DMA benchmark](results/v2-dma-pingpong-benchmark.html) for the
+five-mode comparison, full operation splits, context scaling and repeated
+board captures. At context 128 the final same-binary experiment measures
+**430.024 ms** for CPU copying, **429.781 ms** for blocking DMA,
+**429.043 ms** for cached ping-pong, **424.666 ms** for uncached ping-pong,
+and **425.282 ms** for paced uncached ping-pong. Uncached overlap saves
+**1.25%** against its matched CPU-copy baseline; two passes agree within
+0.009%. Pacing does not improve the winning path and is especially costly
+at context 1. Earlier, differently linked experiments measured different
+absolute times, so their baselines must not be mixed.
+
+The separately linked, deployed non-experimental uncached DMA firmware
+measures **402.156 ms** at full context. All board reference checks pass.
+It reserves 502,980 bytes of fixed main RAM, leaving 21,308 bytes unclaimed
+before the heap; heap usage is zero. Its observed core-0 stack watermark is
+1,096/4,096 bytes; core-1 peak remains unmeasured. Exposed copy/control time
+is about 0.098 ms, but shared-resource effects shift time into other
+operations: this is not an 18 ms net saving established by matched controls.
+The prior deployed 416.453 ms image has a different layout; only the
+same-binary measurements isolate the tested mode changes.
+
+The deployed DMA firmware also generates 100 rolling-window tokens in
+**40.374 s**, averaging **403.737 ms/token (2.476863 tokens/s)**. All 100
+board-generated IDs match TFLite exactly. Stage capture is disabled during
+generation; timing includes inference/validation, greedy selection and window
+updates, but excludes the reference check, tokenization, decoding and printing.
+The observed core-0 stack watermark reaches 1,896/4,096 bytes in this run.
+This is not a new matched generation comparison against synchronous copying.
+
+### 6 KiB GELU and softmax lookup-table experiment
+
+`GPT_MATH_LUT=ON` replaces GELU and attention-softmax exponentials with
+float32 linear interpolation at spacing 1/64. It is an **opt-in numerical
+approximation**, not an exact optimization, and defaults OFF. The v2
+entrypoint copies precomputed flash tables into SRAM once, before launching
+the worker; there is no initialization cost during timed inference.
+
+| Table | Domain | Entries | Payload |
+|---|---|---:|---:|
+| exp(-x) | x in [0, 16] | 1,025 | 4,100 bytes |
+| GELU correction x Phi(-x) | x in [0, 8] | 513 | 2,052 bytes |
+
+GELU is reconstructed as `max(x, 0) - correction(abs(x))`, with asymptotic
+tails outside the domain. Softmax retains max subtraction, ordered summation
+and per-element normalization; exponential inputs at or below -16 map to
+zero. The total table payload is **6,152 bytes**, plus small alignment and
+initialization-state overhead. The same constants occupy 6,152 bytes of
+flash. Generated model weights and exact-runtime tolerances are unchanged.
+
+Add `-DGPT_MATH_LUT=ON -DGPT_MATH_LUT_EXPERIMENT=ON` to the optimized DMA
+build flags in a distinct directory, such as
+`PicoGPT/build/v2-pico-lut-experiment`. Other experiment flags must be OFF.
+Startup waits for `/lut`, which checks/profiles exact math, GELU-only LUT,
+exp-only LUT, then both. All modes reserve both tables. The last mode
+remains active for `/profile` and `/generate` until reset.
+Non-experimental `GPT_MATH_LUT=ON` uses both LUTs.
+
+```sh
+python3 PicoGPT/tools/generate_math_lut.py
+make -C PicoGPT test-v2-lut PYTHON=./gpt_venv/bin/python
+PicoGPT/build/v2_lut_experiment lut
+PicoGPT/build/v2_lut_experiment lut_exp input.i32 output.f32
+TF_CPP_MIN_LOG_LEVEL=3 PicoGPT/gpt_venv/bin/python -B \
+  PicoGPT/tools/benchmark_math_lut.py PicoGPT/build/v2_lut_experiment \
+  results/v2-math-lut-accuracy.json
+```
+
+See the [LUT benchmark](results/v2-math-lut-benchmark.html) for static
+operation splits, context scaling, repeated board profiles and accuracy
+details. The final same-binary full-context measurements are:
+
+| Math | Inference | Latency reduction |
+|---|---:|---:|
+| Exact | 407.900 ms | baseline |
+| GELU LUT only | 393.872 ms | 3.44% |
+| Exp LUT only | 404.661 ms | 0.79% |
+| Both LUTs | 389.683 ms | 4.47% |
+
+Two passes agree within 0.25% at full context. All earlier compute
+optimizations and uncached ping-pong DMA remain enabled. The separately
+linked combined-LUT image measures **407.789 ms**, so it does not beat the
+previous exact-DMA image's roughly 402 ms despite the matched LUT gain.
+Experimental mode branches and compile-time specialization change generated
+code as well as layout; the exact cause of the cross-image difference is
+not isolated. These figures must not be mixed to attribute a speedup.
+
+The dense scalar sweep measures GELU maximum absolute error **2.435e-5**
+and in-domain exp maximum relative error **3.063e-5**, but model propagation
+amplifies those differences. Across 104 full contexts and 60 short prefixes
+(125,952 logits per mode), maximum logit errors versus TFLite are:
+
+| Math | Maximum logit error | Original-tolerance violations | Top-1 agreement |
+|---|---:|---:|---:|
+| Exact | 1.669e-5 | 0 | 164/164 |
+| GELU LUT | 0.002966 | 47,633 | 164/164 |
+| Exp LUT | 0.0002824 | 8 | 164/164 |
+| Both LUTs | 0.002949 | 47,778 | 164/164 |
+
+For 100 reference-fed continuation steps, GELU and combined math match
+99 top-1 decisions; exp-only matches all 100. In free-running generation,
+GELU and combined math first diverge at **token 28** (1-based); exp-only
+matches all 100 reference tokens. The actual combined-LUT board firmware
+confirms token-28 divergence and matches all 100 host combined-LUT IDs.
+It generates those tokens in **40.621 s (2.461786 tokens/s)**. These
+agreement checks are not a language-quality evaluation.
+
+Approximate modes print `LUT accuracy: original_tolerance=PASS/FAIL`,
+including maximum/RMS logit error and violation counts. Profiling continues
+to measure the approximation even if the original tolerance fails; it
+does not claim exact-reference parity. The bundled board reference fails
+that tolerance for GELU and combined LUTs, while exp-only passes this one
+reference. Exact regression tests keep the original tolerance.
+
+The final combined image leaves **16,764 bytes** of main RAM unclaimed;
+the four-mode experiment leaves 15,128 bytes. Actual linked SRAM deltas
+also include code/metadata changes, not just the table payload. Heap usage
+remains zero; observed core-0 stack reaches 1,904/4,096 bytes during
+generation, and core-1 peak remains unmeasured. Native boundary/guard tests,
+ASan/UBSan and non-LUT regressions pass.
+
+**The exact-math DMA firmware was restored after this experiment**, with
+a passing 768-logit reference and a fresh full-context profile of
+402.316 ms. LUTs remain available for explicit experimentation, not
+silently enabled in the normal build.
 
 ### FFN packing and SRAM staging experiment
 
@@ -229,9 +473,9 @@ These results do not establish an inherent cost for contiguous SRAM accesses.
 Running both kernels from SRAM, then comparing single-core execution, would
 help separate instruction-fetch effects from data-bank contention.
 
-#### Staging is synchronous, not overlapped prefetch
+#### Historical single-buffer staging is synchronous
 
-The current execution order in each block is:
+Without the optional DMA path, the execution order in each block is:
 
 ```text
 Copy up weights:     core 0 memcpy; core 1 waiting

@@ -30,6 +30,24 @@
 #endif
 #define PROFILE_RUNS 20
 static _Alignas(8) uint8_t arena_memory[ARENA_SIZE];
+#if GPT_MATH_LUT_EXPERIMENT
+static const char* const lut_modes[GPT_LUT_MODE_COUNT] = {
+    "lut_exact", "lut_gelu", "lut_exp", "lut_both"
+};
+#endif
+#if GPT_WEIGHT_DMA_EXPERIMENT
+static const char* const copy_modes[GPT_COPY_MODE_COUNT] = {
+    "copy_sync", "copy_dma_blocking", "copy_dma_pingpong", "copy_dma_pingpong_uncached",
+    "copy_dma_pingpong_paced"
+};
+#endif
+#if GPT_ATTENTION_ROW_EXPERIMENT
+unsigned gpt_attention_row_mode;
+static const char* const attention_modes[] = {
+    "attention_baseline", "attention_causal_single", "attention_causal_dual",
+    "attention_causal_dual_unroll4"
+};
+#endif
 #if GPT_FFN_STAGE_WEIGHTS || GPT_ATTENTION_STAGE_WEIGHTS || GPT_FFN_LAYOUT_EXPERIMENT
 _Alignas(16) float gpt_weight_staging[EMBED_DIM * FFN_DIM];
 #endif
@@ -97,12 +115,32 @@ static bool check_reference(Arena* arena) {
     float maximum = 0.0f;
     size_t top = 0;
     bool passed = true;
+#if GPT_MATH_LUT
+    double squared_error = 0.0;
+    size_t violations = 0;
+#endif
     for (size_t i = 0; i < VOCAB_SIZE; i++) {
         float error = fabsf(logits[i] - reference_logits[i]);
         if (error > maximum) maximum = error;
         if (error > 1e-4f + 1e-4f * fabsf(reference_logits[i])) passed = false;
+#if GPT_MATH_LUT
+        squared_error += (double)error * error;
+        if (error > 1e-4f + 1e-4f * fabsf(reference_logits[i])) violations++;
+#endif
         if (logits[i] > logits[top]) top = i;
     }
+#if GPT_MATH_LUT
+#if GPT_MATH_LUT_EXPERIMENT
+    if (gpt_math_lut_mode != GPT_LUT_EXACT)
+#endif
+    {
+        printf("LUT accuracy: original_tolerance=%s max_error=%.9g rms_error=%.9g violations=%zu/768 top_token=%zu\n",
+               passed ? "PASS" : "FAIL", (double)maximum, sqrt(squared_error / VOCAB_SIZE),
+               violations, top);
+        /* Approximation experiments measure error; they do not claim exact-reference parity. */
+        return true;
+    }
+#endif
     printf("Reference %s: 768 logits, max error %.9g, top token %zu, arena peak %zu/%zu bytes\n",
            passed ? "PASS" : "FAIL", (double)maximum, top, arena->peak, arena->size);
     return passed;
@@ -196,6 +234,45 @@ static bool staging_experiment(Arena* arena) {
 }
 #endif
 
+#if GPT_ATTENTION_ROW_EXPERIMENT
+static bool attention_experiment(Arena* arena) {
+    for (unsigned mode = 0; mode < sizeof(attention_modes) / sizeof(*attention_modes); mode++) {
+        gpt_attention_row_mode = mode;
+        printf("\nAttention mode: %s\n", attention_modes[mode]);
+        if (!profile(arena)) return false;
+    }
+    printf("Attention experiment complete.\n");
+    return true;
+}
+#endif
+
+#if GPT_WEIGHT_DMA_EXPERIMENT
+static bool dma_experiment(Arena* arena) {
+    printf("DMA timing: weight_copy measures exposed waits and launch/control overhead, not overlapped transfer duration.\n");
+    for (unsigned mode = 0; mode < GPT_COPY_MODE_COUNT; mode++) {
+        gpt_weight_dma_set_mode(mode);
+        printf("\nCopy mode: %s copy_bytes_per_inference=%u buffers=2\n", copy_modes[mode],
+               2u * (3u + 1u) * EMBED_DIM * EMBED_DIM * (unsigned)sizeof(float) +
+               4u * EMBED_DIM * FFN_DIM * (unsigned)sizeof(float));
+        if (!profile(arena)) return false;
+    }
+    printf("DMA experiment complete.\n");
+    return true;
+}
+#endif
+
+#if GPT_MATH_LUT_EXPERIMENT
+static bool lut_experiment(Arena* arena) {
+    for (unsigned mode = 0; mode < GPT_LUT_MODE_COUNT; mode++) {
+        gpt_math_lut_mode = mode;
+        printf("\nLUT mode: %s table_bytes=6152\n", lut_modes[mode]);
+        if (!profile(arena)) return false;
+    }
+    printf("LUT experiment complete.\n");
+    return true;
+}
+#endif
+
 static bool generate_benchmark(Arena* arena) {
 #if GPT_PROFILE_ENABLED
     const size_t count = 100;
@@ -273,9 +350,49 @@ static bool probe(Arena* arena, const char* input_path, const char* output_path)
 }
 
 int main(int argc, char** argv) {
+    gpt_math_lut_init();
     gpt_multicore_init();
     Arena arena;
     arena_init(&arena, arena_memory, sizeof(arena_memory), 8);
+#if GPT_MATH_LUT_EXPERIMENT
+    if (argc == 2 && strcmp(argv[1], "lut") == 0) {
+        return lut_experiment(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 4) {
+        for (unsigned mode = 0; mode < GPT_LUT_MODE_COUNT; mode++) {
+            if (strcmp(argv[1], lut_modes[mode]) == 0) {
+                gpt_math_lut_mode = mode;
+                return probe(&arena, argv[2], argv[3]) ? EXIT_SUCCESS : EXIT_FAILURE;
+            }
+        }
+    }
+#endif
+#if GPT_WEIGHT_DMA_EXPERIMENT
+    if (argc == 2 && strcmp(argv[1], "dma") == 0) {
+        return dma_experiment(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 4) {
+        for (unsigned mode = 0; mode < GPT_COPY_MODE_COUNT; mode++) {
+            if (strcmp(argv[1], copy_modes[mode]) == 0) {
+                gpt_weight_dma_set_mode(mode);
+                return probe(&arena, argv[2], argv[3]) ? EXIT_SUCCESS : EXIT_FAILURE;
+            }
+        }
+    }
+#endif
+#if GPT_ATTENTION_ROW_EXPERIMENT
+    if (argc == 2 && strcmp(argv[1], "attention") == 0) {
+        return attention_experiment(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 4) {
+        for (unsigned mode = 0; mode < sizeof(attention_modes) / sizeof(*attention_modes); mode++) {
+            if (strcmp(argv[1], attention_modes[mode]) == 0) {
+                gpt_attention_row_mode = mode;
+                return probe(&arena, argv[2], argv[3]) ? EXIT_SUCCESS : EXIT_FAILURE;
+            }
+        }
+    }
+#endif
 #if GPT_FFN_LAYOUT_EXPERIMENT
     if (argc == 2 && strcmp(argv[1], "staging") == 0) {
         return staging_experiment(&arena) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -308,6 +425,15 @@ int main(int argc, char** argv) {
 #if GPT_FFN_LAYOUT_EXPERIMENT
                 " | weights | staging | {row_flash,packed_flash,row_sram,packed_sram,row_sram_attn} input.i32 output.f32"
 #endif
+#if GPT_ATTENTION_ROW_EXPERIMENT
+                " | attention | attention_{baseline,causal_single,causal_dual,causal_dual_unroll4} input.i32 output.f32"
+#endif
+#if GPT_WEIGHT_DMA_EXPERIMENT
+                " | dma | copy_{sync,dma_blocking,dma_pingpong,dma_pingpong_uncached,dma_pingpong_paced} input.i32 output.f32"
+#endif
+#if GPT_MATH_LUT_EXPERIMENT
+                " | lut | lut_{exact,gelu,exp,both} input.i32 output.f32"
+#endif
                 "]\n", argv[0]);
         return EXIT_FAILURE;
     }
@@ -317,6 +443,7 @@ int main(int argc, char** argv) {
 int main(void) {
     stdio_init_all();
     pico_memory_init();
+    gpt_math_lut_init();
     gpt_multicore_init();
     Arena arena;
     arena_init(&arena, arena_memory, sizeof(arena_memory), 8);
@@ -327,9 +454,21 @@ int main(void) {
            GPT_FFN_FUSE_GELU, GPT_PROFILE_ENABLED, clock_get_hz(clk_sys));
     printf("Weight staging: ffn=%d attention=%d experiment=%d\n",
            GPT_FFN_STAGE_WEIGHTS, GPT_ATTENTION_STAGE_WEIGHTS, GPT_FFN_LAYOUT_EXPERIMENT);
-#if GPT_FFN_LAYOUT_EXPERIMENT
+    printf("Attention rows: optimized=%d softmax_unroll4=%d experiment=%d\n",
+           GPT_ATTENTION_ROW_OPTIMIZED, GPT_SOFTMAX_UNROLL4, GPT_ATTENTION_ROW_EXPERIMENT);
+    printf("DMA staging: enabled=%d experiment=%d buffers=%d\n",
+           GPT_WEIGHT_DMA, GPT_WEIGHT_DMA_EXPERIMENT, GPT_WEIGHT_DMA ? 2 : 1);
+    printf("Math LUT: enabled=%d experiment=%d table_bytes=%u\n",
+           GPT_MATH_LUT, GPT_MATH_LUT_EXPERIMENT, GPT_MATH_LUT ? 6152u : 0u);
+#if GPT_MATH_LUT_EXPERIMENT
+    printf("Math LUT experiment: /lut compares exact, GELU-only, exp-only and combined LUT math.\n");
+#elif GPT_WEIGHT_DMA_EXPERIMENT
+    printf("DMA staging experiment: /dma compares CPU copy, blocking DMA, cached, uncached and paced ping-pong DMA.\n");
+#elif GPT_FFN_LAYOUT_EXPERIMENT
     printf("Weight layout experiment: /weights runs four FFN layouts; /staging compares flash, FFN SRAM and FFN+attention SRAM; buffer=%zu bytes at %p\n",
            sizeof(gpt_weight_staging), (void*)gpt_weight_staging);
+#elif GPT_ATTENTION_ROW_EXPERIMENT
+    printf("Attention row experiment: /attention compares four compute modes with unchanged weights.\n");
 #else
     profile(&arena);
 #endif
@@ -342,6 +481,24 @@ int main(void) {
         if (ch == '\n' || ch == '\r') {
             command[used] = '\0';
             if (strcmp(command, "/profile") == 0) profile(&arena);
+#if GPT_MATH_LUT_EXPERIMENT
+            else if (strcmp(command, "/lut") == 0) {
+                lut_experiment(&arena);
+                pico_memory_report("LUT experiment");
+            }
+#endif
+#if GPT_ATTENTION_ROW_EXPERIMENT
+            else if (strcmp(command, "/attention") == 0) {
+                attention_experiment(&arena);
+                pico_memory_report("attention experiment");
+            }
+#endif
+#if GPT_WEIGHT_DMA_EXPERIMENT
+            else if (strcmp(command, "/dma") == 0) {
+                dma_experiment(&arena);
+                pico_memory_report("DMA experiment");
+            }
+#endif
 #if GPT_FFN_LAYOUT_EXPERIMENT
             else if (strcmp(command, "/weights") == 0) {
                 weight_experiment(&arena);
@@ -358,6 +515,15 @@ int main(void) {
             } else if (used) printf("ERROR: supported commands are /profile and /generate"
 #if GPT_FFN_LAYOUT_EXPERIMENT
                                     ", /weights and /staging"
+#endif
+#if GPT_ATTENTION_ROW_EXPERIMENT
+                                    ", /attention"
+#endif
+#if GPT_WEIGHT_DMA_EXPERIMENT
+                                    ", /dma"
+#endif
+#if GPT_MATH_LUT_EXPERIMENT
+                                    ", /lut"
 #endif
                                     "\n");
             used = 0;

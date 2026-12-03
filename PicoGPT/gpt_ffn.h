@@ -101,20 +101,21 @@ static inline void ffn_forward_add_residual(
                 sum2 += a * weights[2];
                 sum3 += a * weights[3];
             }
-            hidden_row[j] = gelu_activation(sum0);
-            hidden_row[j + 1] = gelu_activation(sum1);
-            hidden_row[j + 2] = gelu_activation(sum2);
-            hidden_row[j + 3] = gelu_activation(sum3);
+            hidden_row[j] = gpt_gelu(sum0);
+            hidden_row[j + 1] = gpt_gelu(sum1);
+            hidden_row[j + 2] = gpt_gelu(sum2);
+            hidden_row[j + 3] = gpt_gelu(sum3);
         }
         for (; j < ffn_dim; j++) {
             float sum = 0.0f;
             for (size_t k = 0; k < embed_dim; k++) {
                 sum += row[k] * up_weights[k * ffn_dim + j];
             }
-            hidden_row[j] = gelu_activation(sum);
+            hidden_row[j] = gpt_gelu(sum);
         }
     }
     GPT_PROFILE_END(GPT_STAGE_FFN_UP);
+    gpt_release_weights(up_weights);
 #else
 #if GPT_FFN_LAYOUT_EXPERIMENT
     gpt_ffn_matmul(input, seq_len, embed_dim, up_weights, ffn_dim, NULL, hidden);
@@ -122,6 +123,7 @@ static inline void ffn_forward_add_residual(
     matmul(input, seq_len, embed_dim, up_weights, ffn_dim, hidden);
 #endif
     GPT_PROFILE_END(GPT_STAGE_FFN_UP);
+    gpt_release_weights(up_weights);
     GPT_PROFILE_BEGIN(GPT_STAGE_GELU);
     apply_gelu(hidden, seq_len * ffn_dim);
     GPT_PROFILE_END(GPT_STAGE_GELU);
@@ -138,6 +140,7 @@ static inline void ffn_forward_add_residual(
     matmul_with_residual(hidden, seq_len, ffn_dim, down_weights, embed_dim, residual_input, output);
 #endif
     GPT_PROFILE_END(GPT_STAGE_FFN_DOWN_RESIDUAL);
+    gpt_release_weights(down_weights);
 }
 
 /**

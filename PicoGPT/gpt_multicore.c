@@ -6,12 +6,13 @@
 
 #include "gpt_weights_select.h"
 #include "gpt_utils.h"
+#include "gpt_attention_kernels.h"
 
 #if !GPT_MULTICORE
 #error "Only compile gpt_multicore.c for a multicore build"
 #endif
 
-typedef enum { JOB_MATMUL, JOB_GELU, JOB_PACKED } JobKind;
+typedef enum { JOB_MATMUL, JOB_GELU, JOB_PACKED, JOB_SCORES, JOB_SOFTMAX } JobKind;
 
 typedef struct {
     JobKind kind;
@@ -22,6 +23,8 @@ typedef struct {
     size_t rows;
     size_t inner;
     size_t columns;
+    size_t first_row;
+    bool unrolled;
 } CoreJob;
 
 static CoreJob shared_job;
@@ -33,6 +36,12 @@ static bool busy;
 static void execute(const CoreJob* job) {
     if (job->kind == JOB_GELU) {
         apply_gelu_single_core(job->output, job->rows);
+    } else if (job->kind == JOB_SCORES) {
+        attention_scores_rows(job->a, job->b, job->output, job->first_row,
+                              job->rows, job->columns, job->inner);
+    } else if (job->kind == JOB_SOFTMAX) {
+        attention_softmax_rows(job->output, job->first_row, job->rows,
+                               job->columns, job->unrolled);
 #if GPT_FFN_LAYOUT_EXPERIMENT
     } else if (job->kind == JOB_PACKED) {
         matmul_packed4(job->a, job->rows, job->inner, job->b, job->columns,
@@ -90,9 +99,19 @@ static void run_job(CoreJob job) {
     }
     busy = true;
     size_t first_rows = job.rows - job.rows / 2;
+    bool attention_rows = job.kind == JOB_SCORES || job.kind == JOB_SOFTMAX;
+    if (attention_rows) {
+        /* Later causal rows have more work: split near half the triangle. */
+        size_t target = job.rows * (job.rows + 1) / 4;
+        first_rows = 1;
+        while (first_rows < job.rows - 1 &&
+               first_rows * (first_rows + 1) / 2 < target) first_rows++;
+    }
     CoreJob second = job;
     second.rows -= first_rows;
-    if (job.kind == JOB_GELU) {
+    if (attention_rows) {
+        second.first_row += first_rows;
+    } else if (job.kind == JOB_GELU) {
         second.output += first_rows;
     } else {
         second.a += first_rows * job.inner;
@@ -111,11 +130,24 @@ void gpt_multicore_matmul(
     const float* a, size_t rows, size_t inner,
     const float* b, size_t columns, const float* residual, float* output
 ) {
-    run_job((CoreJob){JOB_MATMUL, a, b, residual, output, rows, inner, columns});
+    run_job((CoreJob){.kind=JOB_MATMUL, .a=a, .b=b, .residual=residual,
+                     .output=output, .rows=rows, .inner=inner, .columns=columns});
 }
 
 void gpt_multicore_gelu(float* data, size_t length) {
-    run_job((CoreJob){JOB_GELU, NULL, NULL, NULL, data, length, 0, 0});
+    run_job((CoreJob){.kind=JOB_GELU, .output=data, .rows=length});
+}
+
+void gpt_multicore_attention_scores(
+    const float* query, const float* key, float* scores, size_t length, size_t width
+) {
+    run_job((CoreJob){.kind=JOB_SCORES, .a=query, .b=key, .output=scores,
+                     .rows=length, .inner=width, .columns=length});
+}
+
+void gpt_multicore_attention_softmax(float* scores, size_t length, bool unrolled) {
+    run_job((CoreJob){.kind=JOB_SOFTMAX, .output=scores, .rows=length,
+                     .columns=length, .unrolled=unrolled});
 }
 
 #if GPT_FFN_LAYOUT_EXPERIMENT
@@ -126,6 +158,7 @@ void gpt_multicore_matmul_packed(
     if (columns % 4 != 0 || !inner || !columns) {
         panic("Packed matmul requires nonzero inner/columns and four-lane output groups");
     }
-    run_job((CoreJob){JOB_PACKED, a, b, residual, output, rows, inner, columns});
+    run_job((CoreJob){.kind=JOB_PACKED, .a=a, .b=b, .residual=residual,
+                     .output=output, .rows=rows, .inner=inner, .columns=columns});
 }
 #endif

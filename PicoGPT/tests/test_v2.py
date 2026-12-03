@@ -156,6 +156,31 @@ class V2Tests(unittest.TestCase):
                 expected = original.reshape(inner, columns // 4, 4).transpose(1, 0, 2)
                 np.testing.assert_array_equal(values(name + "_packed"), expected.reshape(-1))
 
+    @unittest.skipUnless(os.environ.get("V2_DMA_EXPERIMENT"), "DMA experiment binary only")
+    def test_dma_profile_accounting(self):
+        run = subprocess.run([str(EXECUTABLE), "dma"], check=True,
+                             capture_output=True, text=True)
+        sections = run.stdout.split("Copy mode: ")[1:]
+        self.assertEqual(len(sections), 5)
+        for mode, section in zip(("copy_sync", "copy_dma_blocking", "copy_dma_pingpong",
+                                  "copy_dma_pingpong_uncached", "copy_dma_pingpong_paced"), sections):
+            self.assertTrue(section.startswith(mode + " "))
+            self.assertIn("Reference PASS", section)
+            self.assertIn("copy_bytes_per_inference=393216 buffers=2", section)
+            profiles = section.split("Profile context=")[1:]
+            self.assertEqual(len(profiles), 4)
+            for profile in profiles:
+                total = float(re.search(r"runs=20 average_us=([\d.]+)", profile)[1])
+                accounted = sum(float(value) for value in re.findall(
+                    r"^[012],\w+,([\d.]+),[\d.]+$", profile, re.M))
+                other = float(re.search(
+                    r"^other,allocation_validation_instrumentation,([\d.]+)$", profile, re.M)[1])
+                self.assertAlmostEqual(accounted + other, total, delta=0.03)
+                for layer in (0, 1):
+                    calls = float(re.search(
+                        rf"^{layer},weight_copy,[\d.]+,([\d.]+)$", profile, re.M)[1])
+                    self.assertEqual(calls, 4 if mode == "copy_sync" else 8)
+
     @unittest.skipUnless(os.environ.get("V2_WEIGHT_EXPERIMENT"), "weight experiment binary only")
     def test_weight_copy_accounting(self):
         run = subprocess.run([str(EXECUTABLE), "weights"], check=True,
@@ -187,6 +212,21 @@ class V2Tests(unittest.TestCase):
                 for elapsed, calls in values:
                     self.assertGreaterEqual(float(elapsed), 0)
                     self.assertEqual(float(calls), (0, 2, 4)[mode])
+
+    @unittest.skipUnless(os.environ.get("V2_ATTENTION_EXPERIMENT"), "attention experiment binary only")
+    def test_attention_modes_profile(self):
+        run = subprocess.run([str(EXECUTABLE), "attention"], check=True,
+                             capture_output=True, text=True)
+        sections = run.stdout.split("Attention mode: ")[1:]
+        self.assertEqual(len(sections), 4)
+        for section in sections:
+            self.assertIn("Reference PASS", section)
+            profiles = section.split("Profile context=")[1:]
+            self.assertEqual(len(profiles), 4)
+            for profile in profiles:
+                calls = re.findall(r"^[01],(?:attention_scores|mask_softmax),[\d.]+,([\d.]+)$",
+                                   profile, re.M)
+                self.assertEqual([float(value) for value in calls], [4, 4, 4, 4])
 
 
 if __name__ == "__main__":

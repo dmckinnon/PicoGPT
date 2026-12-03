@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "gpt_math_lut.h"
 
 // Mathematical constants
 #define GPT_PI 3.14159265358979323846f
@@ -43,7 +44,7 @@ static inline void softmax(float* input, float* output, size_t length) {
     // Compute exponentials and sum
     float sum = 0.0f;
     for (size_t i = 0; i < length; i++) {
-        output[i] = expf(input[i] - max_val);
+        output[i] = gpt_softmax_exp(input[i] - max_val);
         sum += output[i];
     }
     
@@ -328,7 +329,7 @@ static inline void zero_tensor(float* data, size_t length) {
  */
 static inline void apply_gelu_single_core(float* data, size_t length) {
     for (size_t i = 0; i < length; i++) {
-        data[i] = gelu_activation(data[i]);
+        data[i] = gpt_gelu(data[i]);
     }
 }
 

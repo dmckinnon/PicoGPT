@@ -39,6 +39,34 @@ option(GPT_MULTICORE "Use a persistent core-1 worker for matmul, residual matmul
 option(GPT_FFN_LAYOUT_EXPERIMENT "Compare row/packed FFN weights in flash/SRAM in one binary" OFF)
 option(GPT_FFN_STAGE_WEIGHTS "Stage each v2 FFN projection in a shared SRAM buffer" OFF)
 option(GPT_ATTENTION_STAGE_WEIGHTS "Stage v2 QKV and attention output weights in shared SRAM" OFF)
+option(GPT_ATTENTION_ROW_OPTIMIZED "Skip future scores and parallelize causal score/softmax rows" OFF)
+option(GPT_SOFTMAX_UNROLL4 "Unroll causal softmax without changing reduction order" OFF)
+option(GPT_ATTENTION_ROW_EXPERIMENT "Compare baseline, causal, parallel and unrolled attention in one binary" OFF)
+option(GPT_WEIGHT_DMA "Use DMA and two SRAM weight buffers with overlapping prefetch" OFF)
+option(GPT_WEIGHT_DMA_EXPERIMENT "Compare CPU copy, blocking DMA and overlapped DMA in one binary" OFF)
+option(GPT_MATH_LUT "Approximate GELU and softmax exponentials with 6152 bytes of SRAM tables" OFF)
+option(GPT_MATH_LUT_EXPERIMENT "Compare exact, GELU-only, exp-only and combined LUT math" OFF)
+if(GPT_MATH_LUT AND NOT GPT_MODEL_V2)
+    message(FATAL_ERROR "Math LUT bring-up requires the v2 model.")
+endif()
+if(GPT_MATH_LUT_EXPERIMENT AND (NOT GPT_MATH_LUT OR NOT GPT_PROFILE_ENABLED OR GPT_WEIGHT_DMA_EXPERIMENT OR GPT_ATTENTION_ROW_EXPERIMENT OR GPT_FFN_LAYOUT_EXPERIMENT))
+    message(FATAL_ERROR "Math LUT experiment requires LUT, profiling and no other experiment.")
+endif()
+if(GPT_WEIGHT_DMA AND (NOT GPT_MODEL_V2 OR NOT GPT_FFN_STAGE_WEIGHTS OR NOT GPT_ATTENTION_STAGE_WEIGHTS OR GPT_FFN_FUSE_GELU OR GPT_FFN_LAYOUT_EXPERIMENT))
+    message(FATAL_ERROR "DMA requires v2, both staging options, separate GELU and no layout experiment.")
+endif()
+if(GPT_WEIGHT_DMA_EXPERIMENT AND (NOT GPT_WEIGHT_DMA OR NOT GPT_PROFILE_ENABLED OR GPT_ATTENTION_ROW_EXPERIMENT))
+    message(FATAL_ERROR "DMA experiment requires DMA, profiling and no attention row experiment.")
+endif()
+if((GPT_ATTENTION_ROW_OPTIMIZED OR GPT_ATTENTION_ROW_EXPERIMENT) AND NOT GPT_ATTENTION_UNROLL4)
+    message(FATAL_ERROR "Optimized attention rows require GPT_ATTENTION_UNROLL4.")
+endif()
+if(GPT_ATTENTION_ROW_EXPERIMENT AND (NOT GPT_MODEL_V2 OR NOT GPT_PROFILE_ENABLED OR NOT GPT_MULTICORE))
+    message(FATAL_ERROR "Attention row experiment requires v2, profiling and multicore.")
+endif()
+if(GPT_SOFTMAX_UNROLL4 AND NOT (GPT_ATTENTION_ROW_OPTIMIZED OR GPT_ATTENTION_ROW_EXPERIMENT))
+    message(FATAL_ERROR "Softmax unrolling requires optimized attention rows.")
+endif()
 if((GPT_FFN_STAGE_WEIGHTS OR GPT_ATTENTION_STAGE_WEIGHTS) AND NOT GPT_MODEL_V2)
     message(FATAL_ERROR "Weight staging requires the v2 model.")
 endif()
@@ -60,6 +88,13 @@ else()
 endif()
 target_include_directories(PicoGPT PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(PicoGPT pico_stdlib pico_rand hardware_clocks m)
+if(GPT_MATH_LUT)
+    target_sources(PicoGPT PRIVATE gpt_math_lut.c)
+endif()
+if(GPT_WEIGHT_DMA)
+    target_sources(PicoGPT PRIVATE gpt_weight_dma.c)
+    target_link_libraries(PicoGPT hardware_dma)
+endif()
 if(GPT_MULTICORE)
     target_sources(PicoGPT PRIVATE gpt_multicore.c)
     target_link_libraries(PicoGPT pico_multicore)
@@ -80,6 +115,13 @@ target_compile_definitions(PicoGPT PRIVATE
     GPT_FFN_LAYOUT_EXPERIMENT=$<BOOL:${GPT_FFN_LAYOUT_EXPERIMENT}>
     GPT_FFN_STAGE_WEIGHTS=$<BOOL:${GPT_FFN_STAGE_WEIGHTS}>
     GPT_ATTENTION_STAGE_WEIGHTS=$<BOOL:${GPT_ATTENTION_STAGE_WEIGHTS}>
+    GPT_ATTENTION_ROW_OPTIMIZED=$<BOOL:${GPT_ATTENTION_ROW_OPTIMIZED}>
+    GPT_SOFTMAX_UNROLL4=$<BOOL:${GPT_SOFTMAX_UNROLL4}>
+    GPT_ATTENTION_ROW_EXPERIMENT=$<BOOL:${GPT_ATTENTION_ROW_EXPERIMENT}>
+    GPT_WEIGHT_DMA=$<BOOL:${GPT_WEIGHT_DMA}>
+    GPT_WEIGHT_DMA_EXPERIMENT=$<BOOL:${GPT_WEIGHT_DMA_EXPERIMENT}>
+    GPT_MATH_LUT=$<BOOL:${GPT_MATH_LUT}>
+    GPT_MATH_LUT_EXPERIMENT=$<BOOL:${GPT_MATH_LUT_EXPERIMENT}>
 )
 target_link_options(PicoGPT PRIVATE -Wl,--print-memory-usage)
 

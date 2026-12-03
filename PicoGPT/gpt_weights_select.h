@@ -13,6 +13,27 @@
 #ifndef GPT_ATTENTION_STAGE_WEIGHTS
 #define GPT_ATTENTION_STAGE_WEIGHTS 0
 #endif
+#ifndef GPT_ATTENTION_ROW_OPTIMIZED
+#define GPT_ATTENTION_ROW_OPTIMIZED 0
+#endif
+#ifndef GPT_ATTENTION_ROW_EXPERIMENT
+#define GPT_ATTENTION_ROW_EXPERIMENT 0
+#endif
+#ifndef GPT_SOFTMAX_UNROLL4
+#define GPT_SOFTMAX_UNROLL4 0
+#endif
+#ifndef GPT_WEIGHT_DMA
+#define GPT_WEIGHT_DMA 0
+#endif
+#ifndef GPT_WEIGHT_DMA_EXPERIMENT
+#define GPT_WEIGHT_DMA_EXPERIMENT 0
+#endif
+#ifndef GPT_MATH_LUT
+#define GPT_MATH_LUT 0
+#endif
+#ifndef GPT_MATH_LUT_EXPERIMENT
+#define GPT_MATH_LUT_EXPERIMENT 0
+#endif
 
 #if GPT_MODEL_V2
 #include "gpt_weights_v2/gpt_weights.h"

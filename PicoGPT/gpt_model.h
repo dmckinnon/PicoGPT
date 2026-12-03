@@ -144,11 +144,32 @@ static inline float* gpt_transformer_forward(
         }
     }
     
+#if GPT_WEIGHT_DMA
+    const GPTWeightTransfer plan[] = {
+        {(const float*)layer1_attn_qkv, sizeof(layer1_attn_qkv)},
+        {(const float*)layer1_attn_out, sizeof(layer1_attn_out)},
+        {(const float*)layer1_ffn_up, sizeof(layer1_ffn_up)},
+        {(const float*)layer1_ffn_down, sizeof(layer1_ffn_down)},
+        {(const float*)layer2_attn_qkv, sizeof(layer2_attn_qkv)},
+        {(const float*)layer2_attn_out, sizeof(layer2_attn_out)},
+        {(const float*)layer2_ffn_up, sizeof(layer2_ffn_up)},
+        {(const float*)layer2_ffn_down, sizeof(layer2_ffn_down)}
+    };
+    if (config->num_layers != NUM_LAYERS || config->embed_dim != EMBED_DIM ||
+        config->ffn_dim != FFN_DIM) {
+        printf("Error: DMA staging requires the compiled model dimensions\n");
+        return NULL;
+    }
+    gpt_weight_dma_begin(plan, sizeof(plan) / sizeof(*plan));
+#endif
     // 1. Embedding lookup (token + position)
     GPT_PROFILE_BEGIN(GPT_STAGE_EMBEDDINGS);
     float* embeddings = embedding_op(arena, token_ids, seq_len);
     GPT_PROFILE_END(GPT_STAGE_EMBEDDINGS);
     if (!embeddings) {
+#if GPT_WEIGHT_DMA
+        gpt_weight_dma_abort();
+#endif
         printf("Error: Failed to allocate embeddings\n");
         return NULL;
     }
@@ -163,6 +184,9 @@ static inline float* gpt_transformer_forward(
         GPT_PROFILE_LAYER(layer);
         float* layer_output = transformer_layer(arena, current_output, layer, config, seq_len);
         if (!layer_output) {
+#if GPT_WEIGHT_DMA
+            gpt_weight_dma_abort();
+#endif
             printf("Error: Failed in transformer layer %zu\n", layer);
             return NULL;
         }
@@ -174,6 +198,9 @@ static inline float* gpt_transformer_forward(
 #endif
     }
     GPT_PROFILE_LAYER(NUM_LAYERS);
+#if GPT_WEIGHT_DMA
+    gpt_weight_dma_end();
+#endif
 
     return current_output;
 }

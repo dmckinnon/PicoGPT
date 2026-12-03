@@ -2,6 +2,7 @@
 #define GPT_MULTICORE_H
 
 #include <stddef.h>
+#include <stdbool.h>
 
 #ifndef GPT_MULTICORE
 #define GPT_MULTICORE 0
@@ -15,6 +16,10 @@ void gpt_multicore_matmul(
     const float* b, size_t columns, const float* residual, float* output
 );
 void gpt_multicore_gelu(float* data, size_t length);
+void gpt_multicore_attention_scores(
+    const float* query, const float* key, float* scores, size_t length, size_t width
+);
+void gpt_multicore_attention_softmax(float* scores, size_t length, bool unrolled);
 #if GPT_FFN_LAYOUT_EXPERIMENT
 void gpt_multicore_matmul_packed(
     const float* a, size_t rows, size_t inner,

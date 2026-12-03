@@ -6,10 +6,7 @@
 #include "gpt_weights_select.h"
 #include "gpt_profile.h"
 #include "gpt_weight_staging.h"
-
-#ifndef GPT_ATTENTION_UNROLL4
-#define GPT_ATTENTION_UNROLL4 0
-#endif
+#include "gpt_attention_kernels.h"
 
 /**
  * QKV projection operation
@@ -47,45 +44,6 @@ static inline void qkv_projection(
     
     // Project to Value
     matmul(input, seq_len, embed_dim, v_weights, embed_dim, value);
-}
-
-/* One query against all key rows, sharing each query element across four scores. */
-static inline void attention_query_scores(
-    const float* query,
-    const float* key,
-    float* scores,
-    size_t seq_len,
-    size_t embed_dim
-) {
-    const float scale = INV_SQRT_HEAD_DIM;
-    size_t j = 0;
-#if GPT_ATTENTION_UNROLL4
-    for (; seq_len - j >= 4; j += 4) {
-        const float* key0 = key + j * embed_dim;
-        const float* key1 = key0 + embed_dim;
-        const float* key2 = key1 + embed_dim;
-        const float* key3 = key2 + embed_dim;
-        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
-        for (size_t k = 0; k < embed_dim; k++) {
-            float q = query[k];
-            sum0 += q * key0[k];
-            sum1 += q * key1[k];
-            sum2 += q * key2[k];
-            sum3 += q * key3[k];
-        }
-        scores[j] = sum0 * scale;
-        scores[j + 1] = sum1 * scale;
-        scores[j + 2] = sum2 * scale;
-        scores[j + 3] = sum3 * scale;
-    }
-#endif
-    for (; j < seq_len; j++) {
-        float sum = 0.0f;
-        for (size_t k = 0; k < embed_dim; k++) {
-            sum += query[k] * key[j * embed_dim + k];
-        }
-        scores[j] = sum * scale;
-    }
 }
 
 static inline void attention_weighted_values(
@@ -129,33 +87,51 @@ static inline void scaled_dot_product_attention(
     // Compute Q * K^T / root(embed_dim)
     // query: [seq_len, embed_dim], key^T: [embed_dim, seq_len] -> scores: [seq_len, seq_len]
     GPT_PROFILE_BEGIN(GPT_STAGE_SCORES);
-    for (size_t i = 0; i < seq_len; i++) {
-        attention_query_scores(query + i * embed_dim, key,
-                               attention_scores + i * seq_len, seq_len, embed_dim);
+    if (gpt_attention_rows_enabled()) {
+#if GPT_MULTICORE
+        if (gpt_attention_rows_parallel()) {
+            gpt_multicore_attention_scores(query, key, attention_scores, seq_len, embed_dim);
+        } else
+#endif
+        {
+            attention_scores_rows(query, key, attention_scores, 0, seq_len, seq_len, embed_dim);
+        }
+    } else {
+        for (size_t i = 0; i < seq_len; i++) {
+            attention_query_scores(query + i * embed_dim, key,
+                                   attention_scores + i * seq_len, seq_len, embed_dim);
+        }
     }
     GPT_PROFILE_END(GPT_STAGE_SCORES);
     
     // Apply causal mask and softmax for each query position
     GPT_PROFILE_BEGIN(GPT_STAGE_MASK_SOFTMAX);
-    for (size_t i = 0; i < seq_len; i++) {
-        float* score_row = attention_scores + i * seq_len;
-        
-        // Apply causal mask (can only attend to previous and current positions)
-        size_t j = i + 1;
-#if GPT_ATTENTION_UNROLL4
-        for (; seq_len - j >= 4; j += 4) {
-            score_row[j] = -INFINITY;
-            score_row[j + 1] = -INFINITY;
-            score_row[j + 2] = -INFINITY;
-            score_row[j + 3] = -INFINITY;
-        }
+    if (gpt_attention_rows_enabled()) {
+#if GPT_MULTICORE
+        if (gpt_attention_rows_parallel()) {
+            gpt_multicore_attention_softmax(attention_scores, seq_len,
+                                            gpt_attention_softmax_unrolled());
+        } else
 #endif
-        for (; j < seq_len; j++) {
-            score_row[j] = -INFINITY;
+        {
+            attention_softmax_rows(attention_scores, 0, seq_len, seq_len,
+                                   gpt_attention_softmax_unrolled());
         }
-        
-        // Apply softmax to this row
-        softmax_inplace(score_row, seq_len);
+    } else {
+        for (size_t i = 0; i < seq_len; i++) {
+            float* score_row = attention_scores + i * seq_len;
+            size_t j = i + 1;
+#if GPT_ATTENTION_UNROLL4
+            for (; seq_len - j >= 4; j += 4) {
+                score_row[j] = -INFINITY;
+                score_row[j + 1] = -INFINITY;
+                score_row[j + 2] = -INFINITY;
+                score_row[j + 3] = -INFINITY;
+            }
+#endif
+            for (; j < seq_len; j++) score_row[j] = -INFINITY;
+            softmax_inplace(score_row, seq_len);
+        }
     }
     GPT_PROFILE_END(GPT_STAGE_MASK_SOFTMAX);
     
@@ -226,6 +202,7 @@ static inline float* multi_head_attention(
     GPT_PROFILE_BEGIN(GPT_STAGE_QKV);
     qkv_projection(input, qkv_weights, query, key, value, seq_len, embed_dim);
     GPT_PROFILE_END(GPT_STAGE_QKV);
+    gpt_release_weights(qkv_weights);
     
     // Step 2: Scaled Dot-Product Attention
 #if NUM_HEADS == 1
@@ -304,6 +281,7 @@ static inline float* multi_head_attention(
     attention_output_projection(attention_output, output_weights, final_output, 
                                seq_len, embed_dim);
     GPT_PROFILE_END(GPT_STAGE_ATTN_PROJECTION);
+    gpt_release_weights(output_weights);
     
     return final_output;
 }
